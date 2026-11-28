@@ -166,7 +166,7 @@ iron memory sleep --repos-root ~/Projects
 iron ui --port 7420
 ```
 
-![Iron Memory Second Brain UI](docs/iron-ui-second-brain.png)
+![Iron Memory Second Brain — memories orbit memory.db by rank, with Trust Desk, Agent Lens and 14-day evolution](docs/iron-second-brain.webp)
 
 #### Memory fitness — ranked, not hoarded
 
@@ -249,7 +249,7 @@ Two live Chromium views side-by-side. Every click, PIN keystroke, dialog dismiss
 
 ## 03 / IRON-TERM · PUBLIC PREVIEW · `v0.1.0`
 
-### Run dozens of CLI coding agents across desktop and laptop without melting RAM or focus.
+### Run dozens of CLI coding agents on one machine or many without melting RAM or focus.
 
 <p align="center">
   <img src="packages/iron-term/assets/iron-term-cover.webp" alt="IronTerm — Native Rust + GPUI Multi-Agent Terminal & Headless PTY Daemon" width="100%" />

@@ -141,8 +141,8 @@ iron-termctl wake <id>
 
 # Approve a waiting prompt, move a session, or switch host mode
 iron-termctl approve <id> --action primary
-iron-termctl move <id> --host workstation
-iron-termctl host-mode laptop shared
+iron-termctl move <id> --host <host-id>
+iron-termctl host-mode <host-id> shared
 iron-termctl inspect <id>
 ```
 
