@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use iron_stack::{backup, drift, graph, import, intelligence, mcp, migrate, native, output, refresh, service, sleep, store::{self, Store}, ui};
+use iron_stack::{backup, drift, evolve, graph, import, intelligence, mcp, migrate, native, output, refresh, service, sleep, store::{self, Store}, ui};
 use serde_json::json;
 use std::{
     io::{self, Write},
@@ -38,6 +38,26 @@ enum Command {
         host: String,
         #[arg(long, default_value_t = 7420)]
         port: u16,
+    },
+    Evolve {
+        #[command(subcommand)]
+        command: EvolveCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvolveCommand {
+    Cost {
+        #[arg(long)]
+        claude_root: Option<PathBuf>,
+        #[arg(long, default_value_t = 30)]
+        since_days: u64,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = output::DEFAULT_BUDGET)]
+        max_bytes: usize,
     },
 }
 
@@ -277,6 +297,25 @@ fn default_db() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".local/share/iron/memory.db"))
 }
 
+fn run_evolve(db: &std::path::Path, command: EvolveCommand) -> Result<()> {
+    let EvolveCommand::Cost { claude_root, since_days, project, json, max_bytes } = command;
+    output::validate_budget(max_bytes)?;
+    let claude_root = match claude_root {
+        Some(root) => root,
+        None => PathBuf::from(std::env::var_os("HOME").context("HOME is unset; supply --claude-root")?).join(".claude"),
+    };
+    let query = evolve::cost::CostQuery {
+        claude_root: &claude_root,
+        since_days,
+        project: project.as_deref(),
+        weights: evolve::cost::CostWeights::default(),
+    };
+    let report = evolve::cost::report(&query, db)?;
+    let text = if json { output::encode(&report)? } else { evolve::cost::render_text(&report, max_bytes) };
+    io::stdout().write_all(text.as_bytes())?;
+    Ok(())
+}
+
 fn run_graph(db: &std::path::Path, command: GraphCommand) -> Result<()> {
     let text = match command {
         GraphCommand::Refresh => output::encode(&graph::refresh(db)?)?,
@@ -386,30 +425,31 @@ fn run_readonly_memory(db: &std::path::Path, command: MemoryCommand) -> Result<s
     }
 }
 
+fn run_service_command(db: &std::path::Path, command: Command) -> Result<Option<Command>> {
+    match command {
+        Command::Mcp { claude_root, cavemem_db } => {
+            relabel_legacy_history_before_serving(db);
+            if claude_root.is_some() || cavemem_db.is_some() {
+                refresh::run(db, claude_root.as_deref(), cavemem_db.as_deref(), None)?;
+            }
+            mcp::serve(db).map(|()| None)
+        }
+        Command::Ui { host, port } => {
+            relabel_legacy_history_before_serving(db);
+            ui::serve(db, &host, port).map(|()| None)
+        }
+        Command::Memory { command: MemoryCommand::Graph { command } } => run_graph(db, command).map(|()| None),
+        Command::Evolve { command } => run_evolve(db, command).map(|()| None),
+        other => Ok(Some(other)),
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     let db = cli.db.map(Ok).unwrap_or_else(default_db)?;
-    if let Command::Mcp {
-        claude_root,
-        cavemem_db,
-    } = &cli.command
-    {
-        relabel_legacy_history_before_serving(&db);
-        if claude_root.is_some() || cavemem_db.is_some() {
-            refresh::run(&db, claude_root.as_deref(), cavemem_db.as_deref(), None)?;
-        }
-        return mcp::serve(&db);
-    }
-    if let Command::Ui { host, port } = &cli.command {
-        relabel_legacy_history_before_serving(&db);
-        return ui::serve(&db, host, *port);
-    }
-    if let Command::Memory {
-        command: MemoryCommand::Graph { command },
-    } = cli.command
-    {
-        return run_graph(&db, command);
-    }
-    let result = match cli.command {
+    let Some(command) = run_service_command(&db, cli.command)? else {
+        return Ok(());
+    };
+    let result = match command {
         Command::Memory {
             command: MemoryCommand::Backup { output },
         } => backup::run(&db, &output)?,
@@ -518,7 +558,7 @@ fn run(cli: Cli) -> Result<()> {
                 .context("cannot open Iron index; run memory import first")?;
             service::search_with_archive(&store, Some(&db), args.search.request(Some(args.role))?)?
         }
-        Command::Mcp { .. } | Command::Ui { .. } => unreachable!(),
+        Command::Mcp { .. } | Command::Ui { .. } | Command::Evolve { .. } => unreachable!(),
     };
     io::stdout()
         .lock()

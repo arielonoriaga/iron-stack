@@ -368,3 +368,15 @@ Every package in this monorepo is MIT-licensed and dogfooded daily on production
 </p>
 
 <p align="center"><sub>MIT — Copyright (c) 2026 Ariel Onoriaga · Engineered at Huggian · Zero runtime telemetry · <code>mcp-name: io.github.arielonoriaga/iron-stack</code></sub></p>
+
+### Token cost report (`iron evolve cost`)
+
+Reads Claude Code's own session transcripts (`~/.claude/projects/**.jsonl`, token counts only, never message text) and reports what your setup costs: startup load (tokens loaded before your first message: instructions, skills listing, tools, memory index), weighted cost per user turn, the share spent by subagents, a weekly startup trend and the most expensive projects. Results are cached per transcript, so repeated runs take milliseconds.
+
+```sh
+iron evolve cost                 # last 30 days
+iron evolve cost --since-days 7 --project my-repo --json
+```
+
+It is the measurement base of `iron evolve` (see `docs/design/iron-evolve.md`): cleanups and rule changes are judged by how they move these numbers without lowering quality.
+

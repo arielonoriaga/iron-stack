@@ -1,0 +1,552 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::aliases::{read_private_file, sibling_path, write_private_file_atomic};
+use crate::output;
+
+const CACHE_FILE: &str = "evolve-cost-cache.json";
+const CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const SUBAGENT_DIR: &str = "subagents";
+const SECONDS_PER_DAY: u64 = 86_400;
+const TOP_PROJECTS: usize = 5;
+const TREND_WEEKS: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CostWeights {
+    pub input: f64,
+    pub cache_write: f64,
+    pub cache_read: f64,
+    pub output: f64,
+}
+
+impl Default for CostWeights {
+    fn default() -> Self {
+        Self { input: 1.0, cache_write: 1.25, cache_read: 0.1, output: 5.0 }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptStats {
+    pub session_id: String,
+    pub project: String,
+    pub subagent: bool,
+    pub started: Option<String>,
+    pub startup_load: u64,
+    pub input: u64,
+    pub cache_write: u64,
+    pub cache_read: u64,
+    pub output: u64,
+    pub assistant_messages: u64,
+    pub user_turns: u64,
+}
+
+impl TranscriptStats {
+    pub fn weighted(&self, w: &CostWeights) -> f64 {
+        self.input as f64 * w.input
+            + self.cache_write as f64 * w.cache_write
+            + self.cache_read as f64 * w.cache_read
+            + self.output as f64 * w.output
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CacheEntry {
+    size: u64,
+    mtime: u64,
+    stats: TranscriptStats,
+}
+
+#[derive(Debug, Clone)]
+struct TranscriptFile {
+    path: PathBuf,
+    project: String,
+    session_id: String,
+    subagent: bool,
+    size: u64,
+    mtime: u64,
+}
+
+pub struct CostQuery<'a> {
+    pub claude_root: &'a Path,
+    pub since_days: u64,
+    pub project: Option<&'a str>,
+    pub weights: CostWeights,
+}
+
+fn read_usage(value: &Value) -> Option<(u64, u64, u64, u64)> {
+    let usage = value.pointer("/message/usage")?;
+    let field = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+    Some((
+        field("input_tokens"),
+        field("cache_creation_input_tokens"),
+        field("cache_read_input_tokens"),
+        field("output_tokens"),
+    ))
+}
+
+fn is_typed_user_prompt(value: &Value) -> bool {
+    if value.get("type").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    if value.get("isMeta").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    match value.pointer("/message/content") {
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Array(parts)) => parts
+            .first()
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str)
+            == Some("text"),
+        _ => false,
+    }
+}
+
+pub fn scan_transcript(path: &Path, project: &str, session_id: &str, subagent: bool) -> Result<TranscriptStats> {
+    let file = File::open(path).with_context(|| format!("cannot open transcript {}", path.display()))?;
+    let mut stats = TranscriptStats {
+        session_id: session_id.to_owned(),
+        project: project.to_owned(),
+        subagent,
+        ..TranscriptStats::default()
+    };
+    let mut seen_messages: HashSet<String> = HashSet::new();
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        let has_usage = line.contains("\"usage\"");
+        let maybe_user = line.contains("\"type\":\"user\"");
+        if !has_usage && !maybe_user && stats.started.is_some() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+        if stats.started.is_none()
+            && let Some(ts) = value.get("timestamp").and_then(Value::as_str)
+        {
+            stats.started = Some(ts.to_owned());
+        }
+        if has_usage && let Some((input, write, read, out)) = read_usage(&value) {
+            let message_id = value.pointer("/message/id").and_then(Value::as_str).unwrap_or_default();
+            if !message_id.is_empty() && !seen_messages.insert(message_id.to_owned()) {
+                continue;
+            }
+            if stats.assistant_messages == 0 {
+                stats.startup_load = input + write + read;
+            }
+            stats.assistant_messages += 1;
+            stats.input += input;
+            stats.cache_write += write;
+            stats.cache_read += read;
+            stats.output += out;
+        } else if maybe_user && is_typed_user_prompt(&value) {
+            stats.user_turns += 1;
+        }
+    }
+    Ok(stats)
+}
+
+fn file_times(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some((meta.len(), mtime))
+}
+
+fn jsonl_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl"))
+        .collect()
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn discover(claude_root: &Path, cutoff: u64, project_filter: Option<&str>) -> Vec<TranscriptFile> {
+    let Ok(projects) = fs::read_dir(claude_root.join("projects")) else { return Vec::new() };
+    let mut found = Vec::new();
+    for project_dir in projects.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()) {
+        let project = project_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if project_filter.is_some_and(|f| !project.contains(f)) {
+            continue;
+        }
+        let mut push = |path: PathBuf, session_id: String, subagent: bool| {
+            if let Some((size, mtime)) = file_times(&path)
+                && mtime >= cutoff
+            {
+                found.push(TranscriptFile { path, project: project.clone(), session_id, subagent, size, mtime });
+            }
+        };
+        for path in jsonl_in(&project_dir) {
+            let session = stem(&path);
+            push(path, session, false);
+        }
+        if let Ok(sessions) = fs::read_dir(&project_dir) {
+            for session_dir in sessions.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()) {
+                let session = session_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                for path in jsonl_in(&session_dir.join(SUBAGENT_DIR)) {
+                    push(path, session.clone(), true);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn load_cache(path: &Path) -> HashMap<String, CacheEntry> {
+    read_private_file(path, "evolve cost cache", CACHE_MAX_BYTES)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn scan_all(files: &[TranscriptFile], cache: &mut HashMap<String, CacheEntry>) -> (Vec<TranscriptStats>, usize) {
+    let key = |f: &TranscriptFile| f.path.to_string_lossy().into_owned();
+    let stale: Vec<&TranscriptFile> = files
+        .iter()
+        .filter(|f| cache.get(&key(f)).is_none_or(|c| c.size != f.size || c.mtime != f.mtime))
+        .collect();
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(1);
+    let chunk = stale.len().div_ceil(workers).max(1);
+    let fresh: Vec<(String, CacheEntry)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = stale
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .filter_map(|f| {
+                            scan_transcript(&f.path, &f.project, &f.session_id, f.subagent)
+                                .ok()
+                                .map(|stats| (key(f), CacheEntry { size: f.size, mtime: f.mtime, stats }))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let scanned = fresh.len();
+    cache.extend(fresh);
+    let stats = files.iter().filter_map(|f| cache.get(&key(f)).map(|c| c.stats.clone())).collect();
+    (stats, scanned)
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = ((q * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
+    sorted[rank - 1]
+}
+
+fn sorted(mut values: Vec<f64>) -> Vec<f64> {
+    values.sort_by(f64::total_cmp);
+    values
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+pub fn week_start(timestamp: &str) -> Option<String> {
+    let date = timestamp.get(0..10)?;
+    let mut parts = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    let days = days_from_civil(y, m, d);
+    let monday = days - (days + 3).rem_euclid(7);
+    let (wy, wm, wd) = civil_from_days(monday);
+    Some(format!("{wy:04}-{wm:02}-{wd:02}"))
+}
+
+struct SessionRow {
+    project: String,
+    started: Option<String>,
+    startup_load: u64,
+    own_cost: f64,
+    subagent_cost: f64,
+    user_turns: u64,
+}
+
+fn group_sessions(stats: &[TranscriptStats], w: &CostWeights) -> Vec<SessionRow> {
+    let mut sessions: BTreeMap<(String, String), SessionRow> = BTreeMap::new();
+    for s in stats {
+        let row = sessions.entry((s.project.clone(), s.session_id.clone())).or_insert_with(|| SessionRow {
+            project: s.project.clone(),
+            started: None,
+            startup_load: 0,
+            own_cost: 0.0,
+            subagent_cost: 0.0,
+            user_turns: 0,
+        });
+        if s.subagent {
+            row.subagent_cost += s.weighted(w);
+        } else {
+            row.own_cost += s.weighted(w);
+            row.startup_load = s.startup_load;
+            row.user_turns += s.user_turns;
+            row.started = s.started.clone();
+        }
+    }
+    sessions.into_values().filter(|r| r.startup_load > 0).collect()
+}
+
+const PROJECTS_MARKER: &str = "-Projects-";
+const HOME_MARKER: &str = "-home-";
+
+pub fn display_project(slug: &str) -> &str {
+    if let Some(index) = slug.find(PROJECTS_MARKER) {
+        return &slug[index + PROJECTS_MARKER.len()..];
+    }
+    slug.strip_prefix(HOME_MARKER)
+        .and_then(|rest| rest.split_once('-').map(|(_, tail)| tail))
+        .filter(|tail| !tail.is_empty())
+        .unwrap_or(slug)
+}
+
+fn kilo(v: f64) -> String {
+    if v >= 1_000_000.0 {
+        format!("{:.1}M", v / 1_000_000.0)
+    } else {
+        format!("{:.1}k", v / 1_000.0)
+    }
+}
+
+pub fn report(query: &CostQuery<'_>, cache_dir_db: &Path) -> Result<Value> {
+    let cutoff = now_secs().saturating_sub(query.since_days * SECONDS_PER_DAY);
+    let files = discover(query.claude_root, cutoff, query.project);
+    let cache_path = sibling_path(cache_dir_db, CACHE_FILE);
+    let mut cache = cache_path.as_deref().map(load_cache).unwrap_or_default();
+    let (stats, scanned) = scan_all(&files, &mut cache);
+    if let Some(path) = cache_path.as_deref()
+        && scanned > 0
+    {
+        let live: HashMap<String, CacheEntry> = files
+            .iter()
+            .filter_map(|f| {
+                let k = f.path.to_string_lossy().into_owned();
+                cache.get(&k).cloned().map(|c| (k, c))
+            })
+            .collect();
+        let mut retained = load_cache(path);
+        retained.extend(live);
+        write_private_file_atomic(path, "evolve cost cache", &serde_json::to_string(&retained)?)?;
+    }
+    let rows = group_sessions(&stats, &query.weights);
+    Ok(summarize(&rows, query, files.len(), scanned))
+}
+
+fn summarize(rows: &[SessionRow], query: &CostQuery<'_>, files: usize, scanned: usize) -> Value {
+    let startup = sorted(rows.iter().map(|r| r.startup_load as f64).collect());
+    let per_turn = sorted(
+        rows.iter()
+            .filter(|r| r.user_turns > 0)
+            .map(|r| (r.own_cost + r.subagent_cost) / r.user_turns as f64)
+            .collect(),
+    );
+    let total: f64 = rows.iter().map(|r| r.own_cost + r.subagent_cost).sum();
+    let subagent: f64 = rows.iter().map(|r| r.subagent_cost).sum();
+    let mut by_project: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
+    for r in rows {
+        let entry = by_project.entry(r.project.as_str()).or_default();
+        entry.0 += r.own_cost + r.subagent_cost;
+        entry.1 += 1;
+    }
+    let mut projects: Vec<_> = by_project.into_iter().collect();
+    projects.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    let mut weeks: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for r in rows {
+        if let Some(week) = r.started.as_deref().and_then(week_start) {
+            weeks.entry(week).or_default().push(r.startup_load as f64);
+        }
+    }
+    let trend: Vec<Value> = weeks
+        .into_iter()
+        .rev()
+        .take(TREND_WEEKS)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|(week, loads)| {
+            let loads = sorted(loads);
+            json!({"week": week, "sessions": loads.len(), "startup_median": percentile(&loads, 0.5)})
+        })
+        .collect();
+    json!({
+        "since_days": query.since_days,
+        "transcripts": files,
+        "transcripts_scanned": scanned,
+        "sessions": rows.len(),
+        "startup_load": {"median": percentile(&startup, 0.5), "p90": percentile(&startup, 0.9), "min": startup.first().copied().unwrap_or(0.0)},
+        "cost_per_user_turn_median": percentile(&per_turn, 0.5),
+        "weighted_total": total,
+        "subagent_share": if total > 0.0 { subagent / total } else { 0.0 },
+        "weights": {"input": query.weights.input, "cache_write": query.weights.cache_write, "cache_read": query.weights.cache_read, "output": query.weights.output},
+        "weekly_startup": trend,
+        "top_projects": projects.iter().take(TOP_PROJECTS).map(|(p, (cost, n))| json!({"project": p, "sessions": n, "share": if total > 0.0 { cost / total } else { 0.0 }})).collect::<Vec<_>>(),
+    })
+}
+
+pub fn render_text(report: &Value, max_bytes: usize) -> String {
+    let num = |ptr: &str| report.pointer(ptr).and_then(Value::as_f64).unwrap_or(0.0);
+    let mut lines = vec![
+        format!(
+            "iron evolve cost · last {}d · {} sessions ({} transcripts, {} rescanned)",
+            num("/since_days"),
+            num("/sessions"),
+            num("/transcripts"),
+            num("/transcripts_scanned")
+        ),
+        format!(
+            "startup load: median {} · p90 {} · min {} tokens",
+            kilo(num("/startup_load/median")),
+            kilo(num("/startup_load/p90")),
+            kilo(num("/startup_load/min"))
+        ),
+        format!(
+            "cost per user turn (weighted): median {} · subagents {:.0}% of cost · total {}",
+            kilo(num("/cost_per_user_turn_median")),
+            num("/subagent_share") * 100.0,
+            kilo(num("/weighted_total"))
+        ),
+    ];
+    if let Some(weeks) = report.get("weekly_startup").and_then(Value::as_array)
+        && !weeks.is_empty()
+    {
+        let trend: Vec<String> = weeks
+            .iter()
+            .map(|w| {
+                let week = w.get("week").and_then(Value::as_str).unwrap_or("?");
+                let median = w.get("startup_median").and_then(Value::as_f64).unwrap_or(0.0);
+                format!("{} {}", week.get(5..).unwrap_or(week), kilo(median))
+            })
+            .collect();
+        lines.push(format!("weekly startup median: {}", trend.join(" → ")));
+    }
+    if let Some(projects) = report.get("top_projects").and_then(Value::as_array) {
+        let top: Vec<String> = projects
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} {:.0}% ({})",
+                    display_project(p.get("project").and_then(Value::as_str).unwrap_or("?")),
+                    p.get("share").and_then(Value::as_f64).unwrap_or(0.0) * 100.0,
+                    p.get("sessions").and_then(Value::as_u64).unwrap_or(0)
+                )
+            })
+            .collect();
+        lines.push(format!("top projects: {}", top.join(" · ")));
+    }
+    let text = lines.join("\n") + "\n";
+    output::prefix(&text, max_bytes).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(v: Value) -> String {
+        serde_json::to_string(&v).unwrap()
+    }
+
+    fn assistant(id: &str, input: u64, write: u64, read: u64, out: u64) -> String {
+        line(json!({"type":"assistant","timestamp":"2026-11-26T10:00:00Z","message":{"id":id,"usage":{"input_tokens":input,"cache_creation_input_tokens":write,"cache_read_input_tokens":read,"output_tokens":out}}}))
+    }
+
+    fn write_transcript(path: &Path, lines: &[String]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn counts_each_message_once_and_only_typed_prompts_as_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        write_transcript(&path, &[
+            line(json!({"type":"user","timestamp":"2026-11-26T09:59:00Z","message":{"content":"hello"}})),
+            assistant("m1", 2, 40_000, 0, 300),
+            assistant("m1", 2, 40_000, 0, 300),
+            line(json!({"type":"user","message":{"content":[{"type":"tool_result","content":"x"}]}})),
+            line(json!({"type":"user","isMeta":true,"message":{"content":"injected"}})),
+            assistant("m2", 1, 500, 40_000, 100),
+            line(json!({"type":"user","message":{"content":[{"type":"text","text":"next"}]}})),
+        ]);
+        let s = scan_transcript(&path, "p", "s", false).unwrap();
+        assert_eq!(s.assistant_messages, 2);
+        assert_eq!(s.startup_load, 40_002);
+        assert_eq!((s.input, s.cache_write, s.cache_read, s.output), (3, 40_500, 40_000, 400));
+        assert_eq!(s.user_turns, 2);
+        assert_eq!(s.started.as_deref(), Some("2026-11-26T09:59:00Z"));
+    }
+
+    #[test]
+    fn report_attributes_subagents_to_parent_and_reuses_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("memory.db");
+        let project = root.path().join("projects/-home-u-shop");
+        write_transcript(&project.join("s1.jsonl"), &[
+            line(json!({"type":"user","timestamp":"2026-11-26T09:59:00Z","message":{"content":"go"}})),
+            assistant("a", 0, 10_000, 0, 1_000),
+        ]);
+        write_transcript(&project.join("s1/subagents/agent-1.jsonl"), &[assistant("b", 0, 2_000, 0, 0)]);
+        let query = CostQuery { claude_root: root.path(), since_days: 3650, project: None, weights: CostWeights::default() };
+        let first = report(&query, &db).unwrap();
+        assert_eq!(first["sessions"], 1);
+        assert_eq!(first["transcripts"], 2);
+        assert_eq!(first["transcripts_scanned"], 2);
+        let total = 10_000.0 * 1.25 + 1_000.0 * 5.0 + 2_000.0 * 1.25;
+        assert!((first["weighted_total"].as_f64().unwrap() - total).abs() < 1e-6);
+        assert!((first["subagent_share"].as_f64().unwrap() - 2_500.0 / total).abs() < 1e-9);
+        assert_eq!(first["startup_load"]["median"], 10_000.0);
+        let second = report(&query, &db).unwrap();
+        assert_eq!(second["transcripts_scanned"], 0);
+        assert_eq!(second["weighted_total"], first["weighted_total"]);
+        let text = render_text(&second, 2_000);
+        assert!(text.contains("1 sessions"), "{text}");
+        assert!(text.contains("top projects: shop 100% (1)"), "{text}");
+    }
+
+    #[test]
+    fn project_slugs_are_shown_without_the_home_prefix() {
+        assert_eq!(display_project("-home-alex-Projects-shop-api"), "shop-api");
+        assert_eq!(display_project("-home-alex--claude"), "-claude");
+        assert_eq!(display_project("-home-alex"), "-home-alex");
+        assert_eq!(display_project("custom"), "custom");
+    }
+
+    #[test]
+    fn week_start_is_the_monday_of_the_iso_week() {
+        assert_eq!(week_start("2026-11-28T10:00:00Z").as_deref(), Some("2026-11-23"));
+        assert_eq!(week_start("2026-11-23T00:00:00Z").as_deref(), Some("2026-11-23"));
+        assert_eq!(week_start("2026-01-01").as_deref(), Some("2025-12-29"));
+        assert_eq!(week_start("bad"), None);
+    }
+}
