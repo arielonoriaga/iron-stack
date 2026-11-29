@@ -211,6 +211,20 @@ export interface ViewportRendererHealth {
   emulationActive: boolean;
 }
 
+type DownloadListener = (event: Electron.Event, item: Electron.DownloadItem, webContents: WebContents) => void;
+
+function detachDownloadListenerDuringShutdown(sess: Session, listener: DownloadListener): void {
+  try {
+    if (typeof sess.off === 'function') {
+      sess.off('will-download', listener);
+    } else if (typeof sess.removeListener === 'function') {
+      sess.removeListener('will-download', listener);
+    }
+  } catch {
+    return;
+  }
+}
+
 function closeWebContentsIfOpen(wc: WebContents): void {
   try {
     if (!wc.isDestroyed()) wc.close({ waitForBeforeUnload: false });
@@ -6846,15 +6860,7 @@ export class TabManager implements MirrorViewportLookup {
     this.activeTracesByTab.clear();
     this.mirrorMissByTab.clear();
     for (const [sess, listener] of Array.from(this.downloadHookedSessions.entries())) {
-      try {
-        if (typeof sess.off === 'function') {
-          sess.off('will-download', listener);
-        } else if (typeof sess.removeListener === 'function') {
-          sess.removeListener('will-download', listener);
-        }
-      } catch {
-        // Ignore session listener cleanup errors during shutdown.
-      }
+      detachDownloadListenerDuringShutdown(sess, listener);
     }
     this.downloadHookedSessions.clear();
     if (this.autoSleepTimer) {

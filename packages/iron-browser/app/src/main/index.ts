@@ -255,7 +255,7 @@ export interface ShortcutTarget {
     closeFindBar?: () => void;
   } | null;
   mainWindow: Pick<BrowserWindowType, 'webContents' | 'isFullScreen' | 'setFullScreen'> | null;
-  inputSource?: 'shell' | 'page';
+  inputSource?: InputSource;
 }
 
 type ShortcutTabManager = NonNullable<ShortcutTarget['tabManager']>;
@@ -289,21 +289,60 @@ function isActiveTabLoading(mgr: ShortcutTabManager): boolean {
   return tabs.some((t) => t.id === activeTabId && t.loading);
 }
 
+const INPUT_SOURCE = { shell: 'shell', page: 'page' } as const;
+
+type InputSource = (typeof INPUT_SOURCE)[keyof typeof INPUT_SOURCE];
+
+const KEY = {
+  Digit0: '0',
+  Backquote: '`',
+  F: 'f',
+  F3: 'f3',
+  G: 'g',
+  Escape: 'escape',
+  Tab: 'tab',
+  PageDown: 'pagedown',
+  PageUp: 'pageup',
+  ArrowLeft: 'arrowleft',
+  ArrowRight: 'arrowright',
+  BracketLeft: '[',
+  BracketRight: ']',
+  L: 'l',
+  F6: 'f6',
+  D: 'd',
+  Backslash: '\\',
+  M: 'm',
+  T: 't',
+  W: 'w',
+  R: 'r',
+  F5: 'f5',
+  F12: 'f12',
+  I: 'i',
+  J: 'j',
+  F11: 'f11',
+  Equal: '=',
+  Plus: '+',
+  Minus: '-',
+  Underscore: '_',
+} as const;
+
+const APP_COMMAND = { back: 'browser-backward', forward: 'browser-forward' } as const;
+
 function handleAgentDockKey({ input, mgr, ctrl, key }: ShortcutKey): boolean {
-  if (!ctrl || input.shift || (key !== '`' && input.code !== 'Backquote')) return false;
+  if (!ctrl || input.shift || (key !== KEY.Backquote && input.code !== 'Backquote')) return false;
   if (typeof mgr.toggleAgentDock !== 'function') return false;
   mgr.toggleAgentDock();
   return true;
 }
 
 function handleFindKeys({ input, mgr, win, ctrl, key }: ShortcutKey): boolean {
-  if (ctrl && !input.shift && !input.alt && key === 'f') {
+  if (ctrl && !input.shift && !input.alt && key === KEY.F) {
     win.webContents.focus();
     win.webContents.send('shell:open-find');
     return true;
   }
   const findOpen = mgr.isFindOpen?.() ?? false;
-  const findStep = !input.alt && ((!ctrl && key === 'f3') || (ctrl && key === 'g'));
+  const findStep = !input.alt && ((!ctrl && key === KEY.F3) || (ctrl && key === KEY.G));
   if (findStep && findOpen) {
     mgr.findNextMatch(!input.shift);
     return true;
@@ -312,7 +351,7 @@ function handleFindKeys({ input, mgr, win, ctrl, key }: ShortcutKey): boolean {
 }
 
 function handleEscapeKey({ fromShell, input, mgr, ctrl, key }: ShortcutKey): boolean {
-  if (ctrl || input.shift || input.alt || key !== 'escape') return false;
+  if (ctrl || input.shift || input.alt || key !== KEY.Escape) return false;
   if (mgr.isFindOpen?.()) {
     mgr.closeFindBar?.();
     return true;
@@ -324,15 +363,15 @@ function handleEscapeKey({ fromShell, input, mgr, ctrl, key }: ShortcutKey): boo
 
 function handleZoomKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
   if (!ctrl || input.alt) return false;
-  if (key === '=' || key === '+' || input.code === 'Equal' || input.code === 'NumpadAdd') {
+  if (key === KEY.Equal || key === KEY.Plus || input.code === 'Equal' || input.code === 'NumpadAdd') {
     mgr.zoomIn?.();
     return true;
   }
-  if (key === '-' || key === '_' || input.code === 'Minus' || input.code === 'NumpadSubtract') {
+  if (key === KEY.Minus || key === KEY.Underscore || input.code === 'Minus' || input.code === 'NumpadSubtract') {
     mgr.zoomOut?.();
     return true;
   }
-  if (!input.shift && (key === '0' || input.code === 'Digit0' || input.code === 'Numpad0')) {
+  if (!input.shift && (key === KEY.Digit0 || input.code === 'Digit0' || input.code === 'Numpad0')) {
     mgr.zoomReset?.();
     return true;
   }
@@ -341,8 +380,8 @@ function handleZoomKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
 
 function handleTabSelectKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
   if (!ctrl || input.alt) return false;
-  if (key === 'tab' || key === 'pagedown' || key === 'pageup') {
-    const backward = key === 'pageup' || (key === 'tab' && input.shift);
+  if (key === KEY.Tab || key === KEY.PageDown || key === KEY.PageUp) {
+    const backward = key === KEY.PageUp || (key === KEY.Tab && input.shift);
     selectTabByOffset(mgr, backward ? -1 : 1);
     return true;
   }
@@ -356,11 +395,11 @@ function handleHistoryKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
   if (input.shift) return false;
   const altArrow = input.alt && !ctrl;
   const cmdBracket = input.meta && !input.control && !input.alt;
-  if ((altArrow && key === 'arrowleft') || (cmdBracket && key === '[')) {
+  if ((altArrow && key === KEY.ArrowLeft) || (cmdBracket && key === KEY.BracketLeft)) {
     mgr.goBack();
     return true;
   }
-  if ((altArrow && key === 'arrowright') || (cmdBracket && key === ']')) {
+  if ((altArrow && key === KEY.ArrowRight) || (cmdBracket && key === KEY.BracketRight)) {
     mgr.goForward();
     return true;
   }
@@ -370,7 +409,7 @@ function handleHistoryKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
 function handleUrlBarKey({ input, win, ctrl, key }: ShortcutKey): boolean {
   if (input.shift) return false;
   const focusesUrlBar =
-    (ctrl && key === 'l') || (!ctrl && !input.alt && key === 'f6') || (!ctrl && input.alt && key === 'd');
+    (ctrl && key === KEY.L) || (!ctrl && !input.alt && key === KEY.F6) || (!ctrl && input.alt && key === KEY.D);
   if (!focusesUrlBar) return false;
   win.webContents.focus();
   win.webContents.send('shell:focus-url-bar');
@@ -379,16 +418,16 @@ function handleUrlBarKey({ input, win, ctrl, key }: ShortcutKey): boolean {
 
 function handleShellToggleKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
   if (!ctrl) return false;
-  if (!input.shift && key === '\\') {
+  if (!input.shift && key === KEY.Backslash) {
     const state = mgr.getShellState();
     mgr.setRailCollapsed(!state.railCollapsed);
     return true;
   }
-  if (input.shift && key === 'd') {
+  if (input.shift && key === KEY.D) {
     mgr.toggleDualMode();
     return true;
   }
-  if (!input.shift && key === 'm') {
+  if (!input.shift && key === KEY.M) {
     mgr.toggleMirror();
     return true;
   }
@@ -397,12 +436,12 @@ function handleShellToggleKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean 
 
 function handleTabLifecycleKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
   if (!ctrl) return false;
-  if (key === 't') {
+  if (key === KEY.T) {
     if (input.shift) mgr.reopenClosedTab();
     else mgr.createTab({ mode: 'dual' });
     return true;
   }
-  if (!input.shift && key === 'w') {
+  if (!input.shift && key === KEY.W) {
     const active = mgr.getActiveTab();
     if (active) mgr.closeTab(active.id);
     return true;
@@ -411,11 +450,11 @@ function handleTabLifecycleKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean
 }
 
 function handleReloadKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
-  if (input.shift && !input.alt && ((ctrl && key === 'r') || key === 'f5')) {
+  if (input.shift && !input.alt && ((ctrl && key === KEY.R) || key === KEY.F5)) {
     void mgr.reloadTab({ ignoreCache: true });
     return true;
   }
-  if ((ctrl && !input.alt && key === 'r') || (!input.alt && key === 'f5')) {
+  if ((ctrl && !input.alt && key === KEY.R) || (!input.alt && key === KEY.F5)) {
     void mgr.reload();
     return true;
   }
@@ -423,18 +462,18 @@ function handleReloadKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
 }
 
 function handleDevToolsKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
-  if (key === 'f12' || (ctrl && input.shift && key === 'i')) {
+  if (key === KEY.F12 || (ctrl && input.shift && key === KEY.I)) {
     const state = mgr.getShellState();
     mgr.setDockOpen(!state.dockOpen);
     return true;
   }
-  if (!ctrl || !input.shift || input.alt || key !== 'j') return false;
+  if (!ctrl || !input.shift || input.alt || key !== KEY.J) return false;
   mgr.setDockOpen(true);
   return true;
 }
 
 function handleFullScreenKey({ input, win, ctrl, key }: ShortcutKey): boolean {
-  if (ctrl || input.alt || key !== 'f11') return false;
+  if (ctrl || input.alt || key !== KEY.F11) return false;
   win.setFullScreen(!win.isFullScreen());
   return true;
 }
@@ -462,7 +501,7 @@ export function dispatchGlobalShortcut(
   if (!mgr || !win) return false;
   const ctrl = input.control || input.meta;
   const key = input.key.toLowerCase();
-  const shortcut: ShortcutKey = { fromShell: deps.inputSource === 'shell', input, mgr, win, ctrl, key };
+  const shortcut: ShortcutKey = { fromShell: deps.inputSource === INPUT_SOURCE.shell, input, mgr, win, ctrl, key };
   return SHORTCUT_HANDLERS.some((handle) => handle(shortcut));
 }
 
@@ -471,11 +510,11 @@ export function dispatchAppCommand(
   mgr: Pick<TabManager, 'goBack' | 'goForward'> | null,
 ): boolean {
   if (!mgr) return false;
-  if (command === 'browser-backward') {
+  if (command === APP_COMMAND.back) {
     mgr.goBack();
     return true;
   }
-  if (command === 'browser-forward') {
+  if (command === APP_COMMAND.forward) {
     mgr.goForward();
     return true;
   }
@@ -487,7 +526,7 @@ function handleGlobalShortcut(input: Electron.Input): boolean {
 }
 
 function handleShellShortcut(input: Electron.Input): boolean {
-  return dispatchGlobalShortcut(input, { tabManager, mainWindow, inputSource: 'shell' });
+  return dispatchGlobalShortcut(input, { tabManager, mainWindow, inputSource: INPUT_SOURCE.shell });
 }
 
 export function registerIpcHandlers(
