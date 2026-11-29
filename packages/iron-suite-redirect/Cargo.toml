@@ -1,0 +1,18 @@
+[package]
+name = "iron-suite"
+version = "0.4.3"
+edition = "2024"
+license = "MIT"
+description = "Renamed to iron-stack: run cargo install iron-stack. This crate only prints that notice."
+repository = "https://github.com/arielonoriaga/iron-stack"
+homepage = "https://crates.io/crates/iron-stack"
+documentation = "https://docs.rs/iron-stack"
+readme = "README.md"
+keywords = ["mcp", "memory", "claude", "iron-stack"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "iron-suite"
+path = "src/main.rs"
+
+[workspace]
