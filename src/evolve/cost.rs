@@ -21,11 +21,12 @@ const SECONDS_PER_DAY: u64 = 86_400;
 const TOP_PROJECTS: usize = 5;
 const TREND_WEEKS: usize = 6;
 const TOP_AGENTS: usize = 5;
-const SCAN_VERSION: u32 = 3;
-const CORRECTION_MARKER: &str = "capture-correction.sh";
+const SCAN_VERSION: u32 = 4;
 const LEDGER_MARKER: &str = "ledger.sh record";
 const ASSISTANT_MARKER: &str = "\"type\":\"assistant\"";
 
+static CORRECTION_CALL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"capture-correction\.sh\s+[A-Za-z]").expect("valid regex"));
 static PUSHBACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(no\b|nop\b|te dije|no era|eso no|that's not|that is not|wrong|i said|not what)").expect("valid regex")
 });
@@ -210,7 +211,7 @@ fn prompt_text(value: &Value) -> Option<&str> {
 
 fn collect_usage_markers(line: &str, skills: &mut BTreeSet<String>, servers: &mut BTreeSet<String>, stats: &mut TranscriptStats) {
     if line.contains(ASSISTANT_MARKER) {
-        stats.corrections += line.matches(CORRECTION_MARKER).count() as u64;
+        stats.corrections += CORRECTION_CALL.find_iter(line).count() as u64;
         stats.verify_rows += line.matches(LEDGER_MARKER).count() as u64;
     }
     if line.contains("Base directory for this skill") {
@@ -243,6 +244,11 @@ fn read_agent_meta(transcript: &Path) -> AgentMeta {
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
+}
+
+pub(crate) fn transcript_paths(claude_root: &Path, since_days: u64) -> Vec<PathBuf> {
+    let cutoff = now_secs().saturating_sub(since_days * SECONDS_PER_DAY);
+    discover(claude_root, cutoff, None).into_iter().map(|f| f.path).collect()
 }
 
 fn file_times(path: &Path) -> Option<(u64, u64)> {
@@ -630,6 +636,17 @@ pub fn render_text(report: &Value, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_real_correction_calls_count() {
+        let mut stats = TranscriptStats::default();
+        let (mut skills, mut servers) = (BTreeSet::new(), BTreeSet::new());
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","input":{"command":"bash ~/.claude/hooks/improve/capture-correction.sh scope \"note\""}}]}}"#;
+        let read = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","input":{"command":"cat ~/.claude/hooks/improve/capture-correction.sh | head"}}]}}"#;
+        collect_usage_markers(call, &mut skills, &mut servers, &mut stats);
+        collect_usage_markers(read, &mut skills, &mut servers, &mut stats);
+        assert_eq!(stats.corrections, 1);
+    }
 
     fn line(v: Value) -> String {
         serde_json::to_string(&v).unwrap()

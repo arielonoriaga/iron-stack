@@ -387,3 +387,8 @@ It is the measurement base of `iron evolve` (see `docs/design/iron-evolve.md`): 
 
 `iron evolve trial` tests a one-line working rule before it becomes permanent. `propose` stores the text, `start <id> --sha <8 chars>` approves that exact text, and the SessionStart hook shows it to a random half of sessions (decided by a hash of the trial and session ids, so every device agrees). Once a day `score` compares the two halves: cost per user turn (Mann-Whitney), share of sessions with a correction (Fisher exact) and how often work was checked. A rule that makes sessions cheaper without more corrections or less checking is marked `promote` for you to adopt; a harmful one stops itself. Up to 3 rules run at once, each with its own split. Kill switch: `touch ~/.claude/evolve/evolve.off` or `IRON_EVOLVE=0`.
 
+
+### Reporting problems upstream (`iron evolve upstream`)
+
+`iron evolve upstream scan` looks for problems worth fixing in iron-stack itself: iron CLI errors and panics, failing or timed-out iron hooks, call shapes the system graph cannot resolve in two or more of your repos, rules your trials promoted, and shipped skills you hid as unused. Each becomes a local report with the text normalized and scrubbed (no paths, repo names, user, host, emails, IPs or remotes) and a fingerprint. Nothing leaves your machine until you opt in with `iron evolve upstream enable`, read the exact text with `show <fp>`, and run `send <fp> --confirm <fp>` (at most one a day). If an issue with that fingerprint already exists it gets a +1 instead of a duplicate; without an authenticated `gh` you get a prefilled link instead.
+

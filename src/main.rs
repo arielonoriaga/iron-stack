@@ -59,6 +59,30 @@ const IRON_HOST_ENV: &str = "IRON_HOST";
 const IRON_EVOLVE_DIR_ENV: &str = "IRON_EVOLVE_DIR";
 
 #[derive(Subcommand)]
+enum UpstreamCommand {
+    Scan {
+        #[arg(long, default_value_t = 30)]
+        since_days: u64,
+        #[arg(long)]
+        claude_root: Option<PathBuf>,
+    },
+    List,
+    Show {
+        fingerprint: String,
+    },
+    Enable,
+    Disable,
+    Dismiss {
+        fingerprint: String,
+    },
+    Send {
+        fingerprint: String,
+        #[arg(long)]
+        confirm: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum TrialCommand {
     Propose {
         #[arg(long)]
@@ -109,6 +133,12 @@ enum EvolveCommand {
     },
     Accept(DecideArgs),
     Reject(DecideArgs),
+    Upstream {
+        #[command(subcommand)]
+        command: UpstreamCommand,
+        #[arg(long, global = true)]
+        dir: Option<PathBuf>,
+    },
     Trial {
         #[command(subcommand)]
         command: TrialCommand,
@@ -387,6 +417,7 @@ fn run_evolve(db: &std::path::Path, command: EvolveCommand) -> Result<()> {
         EvolveCommand::Accept(args) => decide_proposals(db, args, true)?,
         EvolveCommand::Reject(args) => decide_proposals(db, args, false)?,
         EvolveCommand::Trial { command, dir, host } => run_trial(db, command, dir, host)?,
+        EvolveCommand::Upstream { command, dir } => run_upstream(db, command, dir)?,
         EvolveCommand::Cost { claude_root, since_days, project, json, max_bytes } => {
             run_cost(db, claude_root, since_days, project, json, max_bytes)?
         }
@@ -409,12 +440,57 @@ fn local_host() -> String {
         .unwrap_or_else(|| "local".to_owned())
 }
 
+fn iron_version() -> String {
+    use clap::CommandFactory;
+    Cli::command().get_version().unwrap_or_default().to_owned()
+}
+
+fn evolve_dir(dir: Option<PathBuf>) -> Result<PathBuf> {
+    match dir.or_else(|| std::env::var_os(IRON_EVOLVE_DIR_ENV).map(PathBuf::from)) {
+        Some(dir) => Ok(dir),
+        None => home_path(".claude/evolve"),
+    }
+}
+
+fn run_upstream(db: &std::path::Path, command: UpstreamCommand, dir: Option<PathBuf>) -> Result<String> {
+    use evolve::{upstream::Sources, upstream_detect as detect, upstream_submit as submit};
+    let dir = evolve_dir(dir)?;
+    let _lock = submit::lock(&dir)?;
+    let mut store = submit::load(&dir)?;
+    let now = evolve::trial::now_secs();
+    let text = match command {
+        UpstreamCommand::Scan { since_days, claude_root } => {
+            let claude_root = claude_root.map(Ok).unwrap_or_else(|| home_path(".claude"))?;
+            let graph_db = graph::graph_db_path(db);
+            let proposals = evolve::clean::proposals_path(db).ok();
+            let sources = Sources { claude_root: &claude_root, evolve_dir: &dir, graph_db: graph_db.as_deref(), proposals_file: proposals.as_deref(), since_days };
+            let findings = detect::detect(&sources)?;
+            let added = submit::add_findings(&mut store, &findings, &iron_version(), now);
+            format!("found {} patterns, {added} new reports (nothing was sent)\n{}", findings.len(), submit::render_list(&store))
+        }
+        UpstreamCommand::List => submit::render_list(&store),
+        UpstreamCommand::Show { fingerprint } => submit::show(&store, &fingerprint)?,
+        UpstreamCommand::Enable | UpstreamCommand::Disable => {
+            store.enabled = matches!(command, UpstreamCommand::Enable);
+            submit::render_list(&store)
+        }
+        UpstreamCommand::Dismiss { fingerprint } => {
+            submit::dismiss(&mut store, &fingerprint)?;
+            submit::render_list(&store)
+        }
+        UpstreamCommand::Send { fingerprint, confirm } => match submit::send(&mut store, &fingerprint, &confirm, &submit::GhCli, now)? {
+            submit::SendOutcome::Created(n) => format!("opened issue #{n} on {}\n", submit::UPSTREAM_REPO),
+            submit::SendOutcome::Upvoted(n) => format!("issue #{n} already reports this; added a +1\n"),
+            submit::SendOutcome::Link(url) => format!("gh is not available; open this link to file the report yourself:\n{url}\n"),
+        },
+    };
+    submit::save(&dir, &store)?;
+    Ok(text)
+}
+
 fn run_trial(db: &std::path::Path, command: TrialCommand, dir: Option<PathBuf>, host: Option<String>) -> Result<String> {
     use evolve::trial;
-    let dir = match dir.or_else(|| std::env::var_os(IRON_EVOLVE_DIR_ENV).map(PathBuf::from)) {
-        Some(dir) => dir,
-        None => home_path(".claude/evolve")?,
-    };
+    let dir = evolve_dir(dir)?;
     let host = host.unwrap_or_else(local_host);
     Ok(match command {
         TrialCommand::Propose { title, text } => output::encode(&serde_json::to_value(trial::propose(&dir, &title, &text)?)?)?,

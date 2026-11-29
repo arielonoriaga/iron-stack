@@ -2,9 +2,6 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub mod detect;
-pub mod package;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingClass {
@@ -28,6 +25,7 @@ pub struct Sources<'a> {
     pub claude_root: &'a Path,
     pub evolve_dir: &'a Path,
     pub graph_db: Option<&'a Path>,
+    pub proposals_file: Option<&'a Path>,
     pub since_days: u64,
 }
 

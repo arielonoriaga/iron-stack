@@ -230,7 +230,7 @@ fn now_iso() -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-fn proposals_path(db: &Path) -> Result<PathBuf> {
+pub fn proposals_path(db: &Path) -> Result<PathBuf> {
     sibling_path(db, PROPOSALS_FILE).context("iron evolve requires a durable index path")
 }
 
