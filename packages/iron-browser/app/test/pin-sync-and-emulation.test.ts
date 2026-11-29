@@ -14,7 +14,11 @@ import {
   scanLatestCrashDump,
   StructuredLogger,
 } from '../src/main/diagnostics';
-import { DebuggerCoordinator, type DebuggerTarget } from '../src/main/debugger-coordinator';
+import {
+  DebuggerCoordinator,
+  NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS,
+  type DebuggerTarget,
+} from '../src/main/debugger-coordinator';
 import { MirrorRelay, type IpcMainLike } from '../src/main/mirror-relay';
 import {
   buildIdentityOverrideScript,
@@ -146,6 +150,8 @@ describe('Sunmi V2 Pro Preset & SlowDeviceEmulationManager', () => {
     await mgr.syncViewport('tab-1', 'portrait', wc);
 
     const methods = wc.debugger.commands.map((c) => c.method);
+    const networkEnable = wc.debugger.commands.find((c) => c.method === 'Network.enable');
+    expect(networkEnable?.params).toEqual({ ...NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS });
     expect(methods).toContain('Emulation.setCPUThrottlingRate');
     expect(methods).toContain('Network.emulateNetworkConditions');
     expect(methods).toContain('Network.setExtraHTTPHeaders');

@@ -9,7 +9,11 @@ import type {
   ViewportRole,
 } from '../shared/types';
 import { findPreset } from '../shared/presets';
-import type { DebuggerCoordinator, DebuggerTarget } from './debugger-coordinator';
+import {
+  NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS,
+  type DebuggerCoordinator,
+  type DebuggerTarget,
+} from './debugger-coordinator';
 
 export interface EmulateTargetWebContents extends DebuggerTarget {
   executeJavaScript?(code: string, userGesture?: boolean): Promise<unknown>;
@@ -712,22 +716,35 @@ export class SlowDeviceEmulationManager {
 
     await Promise.all([
       this.debuggerCoordinator
-        .sendCommand(wc, 'Network.enable', {
-          maxTotalBufferSize: 1,
-          maxResourceBufferSize: 1,
-          maxPostDataSize: 1,
-        })
+        .sendCommand(wc, 'Network.enable', NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS)
         .catch(() => {}),
       this.debuggerCoordinator.sendCommand(wc, 'Page.enable').catch(() => {}),
     ]);
     if (wc.isDestroyed()) return;
 
-    // 1. CPU throttling (1 = unthrottled)
+    await this.applyCpuRateWhereOneMeansUnthrottled(wc, state);
+    await this.applyNetworkConditionsAndSaveDataHeader(wc, state);
+    await this.overrideUserAgentOrClearWithEmptyString(wc, state);
+    await this.overrideHardwareConcurrencyOrRestoreHostCount(wc, state, tracked);
+    await this.applyPrefersReducedMotion(wc, state);
+    await this.injectIdentityForNewAndLiveDocuments(wc, state, tracked);
+
+    tracked.hadOverrides = state.active;
+  }
+
+  private async applyCpuRateWhereOneMeansUnthrottled(
+    wc: EmulateTargetWebContents,
+    state: ViewportEmulationState,
+  ): Promise<void> {
     await this.debuggerCoordinator
       .sendCommand(wc, 'Emulation.setCPUThrottlingRate', { rate: state.cpuRate })
       .catch(() => {});
+  }
 
-    // 2. Network conditions + Save-Data request header
+  private async applyNetworkConditionsAndSaveDataHeader(
+    wc: EmulateTargetWebContents,
+    state: ViewportEmulationState,
+  ): Promise<void> {
     await this.debuggerCoordinator
       .sendCommand(wc, 'Network.emulateNetworkConditions', {
         offline: state.network.offline,
@@ -742,8 +759,12 @@ export class SlowDeviceEmulationManager {
         headers: state.saveData ? { 'Save-Data': 'on' } : {},
       })
       .catch(() => {});
+  }
 
-    // 3. User-Agent override (empty string clears override in Chromium CDP; fallback to hostUserAgent)
+  private async overrideUserAgentOrClearWithEmptyString(
+    wc: EmulateTargetWebContents,
+    state: ViewportEmulationState,
+  ): Promise<void> {
     await this.debuggerCoordinator
       .sendCommand(wc, 'Network.setUserAgentOverride', {
         userAgent: state.userAgent ?? '',
@@ -752,23 +773,25 @@ export class SlowDeviceEmulationManager {
           : {}),
       })
       .catch(() => {});
+  }
 
-    // 4. Hardware concurrency override (CDP requires >= 1; restore host core count on reset)
-    if (state.hardwareConcurrency !== null) {
-      await this.debuggerCoordinator
-        .sendCommand(wc, 'Emulation.setHardwareConcurrencyOverride', {
-          hardwareConcurrency: state.hardwareConcurrency,
-        })
-        .catch(() => {});
-    } else if (tracked.hadOverrides) {
-      await this.debuggerCoordinator
-        .sendCommand(wc, 'Emulation.setHardwareConcurrencyOverride', {
-          hardwareConcurrency: HOST_HARDWARE_CONCURRENCY,
-        })
-        .catch(() => {});
-    }
+  private async overrideHardwareConcurrencyOrRestoreHostCount(
+    wc: EmulateTargetWebContents,
+    state: ViewportEmulationState,
+    tracked: AppliedWcTracking,
+  ): Promise<void> {
+    const hardwareConcurrency =
+      state.hardwareConcurrency ?? (tracked.hadOverrides ? HOST_HARDWARE_CONCURRENCY : null);
+    if (hardwareConcurrency === null) return;
+    await this.debuggerCoordinator
+      .sendCommand(wc, 'Emulation.setHardwareConcurrencyOverride', { hardwareConcurrency })
+      .catch(() => {});
+  }
 
-    // 5. Media feature prefers-reduced-motion
+  private async applyPrefersReducedMotion(
+    wc: EmulateTargetWebContents,
+    state: ViewportEmulationState,
+  ): Promise<void> {
     await this.debuggerCoordinator
       .sendCommand(wc, 'Emulation.setEmulatedMedia', {
         features: [
@@ -779,8 +802,13 @@ export class SlowDeviceEmulationManager {
         ],
       })
       .catch(() => {});
+  }
 
-    // 6. navigator.deviceMemory + navigator.connection.saveData (NewDocument + live document)
+  private async injectIdentityForNewAndLiveDocuments(
+    wc: EmulateTargetWebContents,
+    state: ViewportEmulationState,
+    tracked: AppliedWcTracking,
+  ): Promise<void> {
     if (tracked.scriptId !== null) {
       const oldId = tracked.scriptId;
       tracked.scriptId = null;
@@ -805,7 +833,6 @@ export class SlowDeviceEmulationManager {
       await wc.executeJavaScript(identityScript, false).catch(() => {});
     }
 
-    tracked.hadOverrides = state.active;
   }
 
   async calibrateViewport(
