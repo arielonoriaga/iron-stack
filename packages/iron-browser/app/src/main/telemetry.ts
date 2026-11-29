@@ -83,18 +83,39 @@ export function isTelemetryDemanded(demand: TelemetryDemand): boolean {
   );
 }
 
-const electronGpuStatusSource: GpuStatusSource = {
-  read: async () => ({
-    featureStatus: app.getGPUFeatureStatus(),
-    gpuInfo: await app.getGPUInfo('basic'),
-  }),
-  subscribe: (onChange) => {
-    const onGpuInfoUpdate = () => onChange(true);
-    app.on('gpu-info-update', onGpuInfoUpdate);
-    void app.whenReady().then(() => onChange(false));
-    return () => app.removeListener?.('gpu-info-update', onGpuInfoUpdate);
-  },
-};
+export interface GpuStatusApp {
+  getGPUFeatureStatus(): unknown;
+  getGPUInfo(infoType: 'basic' | 'complete'): Promise<unknown>;
+  whenReady(): Promise<unknown>;
+  on(event: 'gpu-info-update', listener: () => void): unknown;
+  removeListener?(event: 'gpu-info-update', listener: () => void): unknown;
+}
+
+export function gpuStatusSourceFor(gpuApp: GpuStatusApp): GpuStatusSource {
+  return {
+    read: async () => ({
+      featureStatus: gpuApp.getGPUFeatureStatus(),
+      gpuInfo: await gpuApp.getGPUInfo('basic'),
+    }),
+    subscribe: (onChange) => {
+      const onGpuInfoUpdate = () => onChange(true);
+      gpuApp.on('gpu-info-update', onGpuInfoUpdate);
+      void gpuApp
+        .whenReady()
+        .then(() => {
+          onChange(false);
+          return gpuApp.getGPUInfo('complete');
+        })
+        .then(
+          () => onChange(true),
+          () => undefined,
+        );
+      return () => gpuApp.removeListener?.('gpu-info-update', onGpuInfoUpdate);
+    },
+  };
+}
+
+const electronGpuStatusSource: GpuStatusSource = gpuStatusSourceFor(app as unknown as GpuStatusApp);
 
 const MAX_CONSOLE_ENTRIES = 400;
 const MAX_NETWORK_ENTRIES = 1000;
@@ -193,6 +214,7 @@ export class TelemetryService {
   private gpuStatus: GpuStatusSummary = UNKNOWN_GPU_STATUS;
   private gpuInfoSettled = false;
   private unsubscribeGpuStatus: (() => void) | null = null;
+  private disposed = false;
 
   constructor(
     private readonly getActiveTarget: () => ActiveTabTarget | null,
@@ -304,6 +326,7 @@ export class TelemetryService {
     if (this.started) return;
     this.started = true;
     this.unsubscribeGpuStatus ??= this.gpuStatusSource.subscribe((gpuInfoSettled) => {
+      if (this.disposed) return;
       if (gpuInfoSettled) this.gpuInfoSettled = true;
       void this.refreshGpuStatus();
     });
@@ -316,6 +339,7 @@ export class TelemetryService {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.stop();
     this.unsubscribeGpuStatus?.();
     this.unsubscribeGpuStatus = null;

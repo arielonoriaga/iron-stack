@@ -34,7 +34,7 @@ const { parseSmapsRollup, readSmapsRollups, accountProcessMemory } = await impor
   '../src/main/process-memory'
 );
 const { classifyGpuStatus, withObservedGlRenderer } = await import('../src/shared/gpu-status');
-const { TelemetryService, isTelemetryDemanded, isWindowAttended } = await import('../src/main/telemetry');
+const { TelemetryService, isTelemetryDemanded, isWindowAttended, gpuStatusSourceFor } = await import('../src/main/telemetry');
 const { DebuggerCoordinator } = await import('../src/main/debugger-coordinator');
 
 const SAMPLE_ROLLUP = `55d0c8a0e000-7ffd5a7f2000 ---p 00000000 00:00 0                          [rollup]
@@ -392,5 +392,41 @@ describe('TelemetryService honesty wiring', () => {
     } finally {
       service.dispose();
     }
+  });
+});
+
+describe('electron GPU status source', () => {
+  function fakeGpuApp(completeInfo: Promise<unknown>) {
+    const listeners: Array<() => void> = [];
+    return {
+      listeners,
+      getGPUFeatureStatus: () => ({ gpu_compositing: 'enabled', webgl: 'enabled' }),
+      getGPUInfo: (infoType: 'basic' | 'complete') => (infoType === 'complete' ? completeInfo : Promise.resolve({})),
+      whenReady: () => Promise.resolve(),
+      on: (_event: 'gpu-info-update', listener: () => void) => {
+        listeners.push(listener);
+      },
+      removeListener: (_event: 'gpu-info-update', listener: () => void) => {
+        listeners.splice(listeners.indexOf(listener), 1);
+      },
+    };
+  }
+
+  test('settles from complete GPU info even when gpu-info-update fired before telemetry subscribed', async () => {
+    const gpuApp = fakeGpuApp(Promise.resolve({}));
+    const settledFlags: boolean[] = [];
+    const unsubscribe = gpuStatusSourceFor(gpuApp).subscribe((settled) => settledFlags.push(settled));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(settledFlags).toEqual([false, true]);
+    unsubscribe();
+    expect(gpuApp.listeners.length).toBe(0);
+  });
+
+  test('stays unsettled when complete GPU info fails, so the label remains unknown instead of guessing', async () => {
+    const gpuApp = fakeGpuApp(Promise.reject(new Error('gpu process gone')));
+    const settledFlags: boolean[] = [];
+    gpuStatusSourceFor(gpuApp).subscribe((settled) => settledFlags.push(settled));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(settledFlags).toEqual([false]);
   });
 });
