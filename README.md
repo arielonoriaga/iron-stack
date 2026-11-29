@@ -396,6 +396,8 @@ It is the measurement base of `iron evolve` (see `docs/design/iron-evolve.md`): 
 
 `iron evolve clean` compares what is installed with what the transcripts show was used: skills never loaded and MCP servers never called in the window become proposals, each with the startup tokens it costs. Nothing changes until you run `iron evolve accept <id>` (hides the skill via `skillOverrides`, or adds the server to the project's `disabledMcpServers`; both files are backed up first) or `iron evolve reject <id>`.
 
+`clean` also reads which subagent types run on the strongest model while only reading and searching (no file edits in at least 90% of runs, 10+ runs). Each becomes a `model_downgrade` proposal with the tokens it spent there; accepting one sets `model: sonnet` in that agent's file under `~/.claude/agents` (backed up first), and for built-in or plugin agents it tells you to pass the model when you dispatch them.
+
 `iron evolve trial` tests a one-line working rule before it becomes permanent. `propose` stores the text, `start <id> --sha <8 chars>` approves that exact text, and the SessionStart hook shows it to a random half of sessions (decided by a hash of the trial and session ids, so every device agrees). Once a day `score` compares the two halves: cost per user turn (Mann-Whitney), share of sessions with a correction (Fisher exact) and how often work was checked. A rule that makes sessions cheaper without more corrections or less checking is marked `promote` for you to adopt; a harmful one stops itself. Up to 3 rules run at once, each with its own split. Kill switch: `touch ~/.claude/evolve/evolve.off` or `IRON_EVOLVE=0`.
 
 

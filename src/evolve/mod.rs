@@ -1,6 +1,7 @@
 pub mod clean;
 pub mod cost;
 pub mod forecast;
+pub mod model_advice;
 pub mod stats;
 pub mod trial;
 pub mod upstream;

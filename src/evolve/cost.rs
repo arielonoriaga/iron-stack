@@ -22,12 +22,15 @@ const SECONDS_PER_DAY: u64 = 86_400;
 const TOP_PROJECTS: usize = 5;
 const TREND_WEEKS: usize = 6;
 const TOP_AGENTS: usize = 5;
-const SCAN_VERSION: u32 = 5;
+const SCAN_VERSION: u32 = 6;
 const LEDGER_MARKER: &str = "ledger.sh record";
 const ASSISTANT_MARKER: &str = "\"type\":\"assistant\"";
 
 static VERIFIED_RECORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"ledger\.sh record\s+\S+\s+\S+\s+\S+\s+verify\s+VERIFIED\b").expect("valid regex")
+});
+static EDIT_TOOL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""name"\s*:\s*"(?:Edit|Write|MultiEdit|NotebookEdit)""#).expect("valid regex")
 });
 static CORRECTION_CALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"capture-correction\.sh\s+[A-Za-z]").expect("valid regex"));
@@ -88,6 +91,8 @@ pub struct TranscriptStats {
     pub verify_rows: u64,
     #[serde(default)]
     pub verified_changes: u64,
+    #[serde(default)]
+    pub edit_tool_uses: u64,
 }
 
 impl TranscriptStats {
@@ -221,6 +226,7 @@ fn collect_usage_markers(line: &str, skills: &mut BTreeSet<String>, servers: &mu
         stats.corrections += CORRECTION_CALL.find_iter(line).count() as u64;
         stats.verify_rows += line.matches(LEDGER_MARKER).count() as u64;
         stats.verified_changes += VERIFIED_RECORD.find_iter(line).count() as u64;
+        stats.edit_tool_uses += EDIT_TOOL.find_iter(line).count() as u64;
     }
     if line.contains("Base directory for this skill") {
         skills.extend(SKILL_LOADED.captures_iter(line).map(|c| c[1].to_owned()));
@@ -533,8 +539,10 @@ fn local_day(iso: &str, offset_secs: i64) -> Option<String> {
     Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
+type DayAccumulator = (usize, u64, f64, Vec<f64>, Vec<f64>);
+
 fn daily_points(rows: &[SessionRow], offset_secs: i64) -> Vec<forecast::DayPoint> {
-    let mut days: BTreeMap<String, (usize, u64, f64, Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    let mut days: BTreeMap<String, DayAccumulator> = BTreeMap::new();
     for r in rows {
         let Some(day) = r.started.as_deref().and_then(|s| local_day(s, offset_secs)) else { continue };
         let entry = days.entry(day).or_default();

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::aliases::{read_private_file, sibling_path, write_private_file_atomic};
 use crate::evolve::cost::{self, CostQuery, CostWeights, TranscriptStats};
+use crate::evolve::model_advice;
 use crate::output;
 
 const PROPOSALS_FILE: &str = "evolve-proposals.json";
@@ -57,6 +58,7 @@ const LISTING_LINE_OVERHEAD: u64 = 4;
 pub enum ProposalKind {
     SkillHide,
     McpDisable,
+    ModelDowngrade,
 }
 
 impl ProposalKind {
@@ -64,6 +66,7 @@ impl ProposalKind {
         match self {
             Self::SkillHide => "skill_hide",
             Self::McpDisable => "mcp_disable",
+            Self::ModelDowngrade => "model_downgrade",
         }
     }
 }
@@ -88,6 +91,8 @@ pub struct Proposal {
     pub created_at: String,
     pub decided_at: Option<String>,
     pub baseline_startup_median: Option<f64>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 pub struct CleanQuery<'a> {
@@ -176,6 +181,40 @@ fn replace_file(path: &Path, previous: &str, body: &str, backup: &Path) -> Resul
     write_preserving_mode(path, &tmp, body)?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+const AGENTS_DIR: &str = "agents";
+const AGENT_EXTENSION: &str = "md";
+const DOWNGRADE_MODEL: &str = "sonnet";
+const MODEL_KEY: &str = "model:";
+const FRONTMATTER: &str = "---";
+
+fn with_model(text: &str, model: &str) -> Option<String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if lines.first().map(String::as_str) != Some(FRONTMATTER) {
+        return None;
+    }
+    let end = lines.iter().skip(1).position(|l| l == FRONTMATTER)? + 1;
+    let wanted = format!("{MODEL_KEY} {model}");
+    match lines[1..end].iter().position(|l| l.starts_with(MODEL_KEY)) {
+        Some(index) => lines[index + 1] = wanted,
+        None => lines.insert(end, wanted),
+    }
+    Some(lines.join("\n") + "\n")
+}
+
+fn set_agent_model(agents_dir: &Path, agent_type: &str, model: &str) -> Result<Vec<String>> {
+    let path = agents_dir.join(agent_type).with_extension(AGENT_EXTENSION);
+    if !path.exists() {
+        return Ok(vec![format!("'{agent_type}' is a built-in agent: pass model: \"{model}\" when you dispatch it")]);
+    }
+    let raw = fs::read_to_string(&path)?;
+    let Some(updated) = with_model(&raw, model) else {
+        return Ok(vec![format!("{} has no frontmatter: add model: {model} by hand", path.display())]);
+    };
+    let backup = PathBuf::from(format!("{}{CLAUDE_JSON_BACKUP_SUFFIX}", path.display()));
+    replace_file(&path, &raw, &updated, &backup)?;
+    Ok(Vec::new())
 }
 
 fn server_names(servers: Option<&Value>) -> impl Iterator<Item = String> + '_ {
@@ -300,6 +339,27 @@ pub fn clean(db: &Path, query: &CleanQuery<'_>) -> Result<Value> {
             created_at: now_iso(),
             decided_at: None,
             baseline_startup_median: None,
+            note: None,
+        });
+        added += 1;
+    }
+    for advice in model_advice::advise(&collected.transcripts, model_advice::MIN_RUNS, model_advice::READ_ONLY_SHARE) {
+        let id = format!("{}:{}", ProposalKind::ModelDowngrade.as_str(), advice.agent_type);
+        if known.contains(&id) {
+            continue;
+        }
+        proposals.push(Proposal {
+            id,
+            kind: ProposalKind::ModelDowngrade,
+            target: advice.agent_type.clone(),
+            status: ProposalStatus::Pending,
+            sessions_observed: advice.runs,
+            window_days: query.window_days,
+            est_tokens_per_session: None,
+            created_at: now_iso(),
+            decided_at: None,
+            baseline_startup_median: None,
+            note: Some(advice.note()),
         });
         added += 1;
     }
@@ -375,6 +435,7 @@ pub fn decide(db: &Path, claude_root: &Path, claude_json: &Path, ids: &[String],
             match proposal.kind {
                 ProposalKind::SkillHide => hide_skill(claude_root, &proposal.target)?,
                 ProposalKind::McpDisable => manual.extend(disable_mcp_server(claude_json, &proposal.target)?),
+                ProposalKind::ModelDowngrade => manual.extend(set_agent_model(&claude_root.join(AGENTS_DIR), &proposal.target, DOWNGRADE_MODEL)?),
             }
             proposal.status = ProposalStatus::Accepted;
         } else {
@@ -397,6 +458,10 @@ pub fn render_proposals(db: &Path, claude_root: &Path, include_decided: bool, ma
         saving
     )];
     for p in &pending {
+        if let Some(note) = &p.note {
+            lines.push(format!("  {} · {}d · {note}", p.id, p.window_days));
+            continue;
+        }
         let est = p.est_tokens_per_session.map_or_else(|| "saving measured after".to_owned(), |t| format!("~{t} tok/session"));
         lines.push(format!("  {} · unused in {} sessions / {}d · {}", p.id, p.sessions_observed, p.window_days, est));
     }
@@ -471,6 +536,21 @@ mod tests {
     }
 
     #[test]
+    fn model_downgrade_rewrites_the_agent_frontmatter_or_explains_built_ins() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(agents.join("searcher.md"), "---\nname: searcher\nmodel: inherit\n---\nbody model: keep\n").unwrap();
+        fs::write(agents.join("plain.md"), "---\nname: plain\n---\nbody\n").unwrap();
+        assert!(set_agent_model(&agents, "searcher", "sonnet").unwrap().is_empty());
+        assert_eq!(fs::read_to_string(agents.join("searcher.md")).unwrap(), "---\nname: searcher\nmodel: sonnet\n---\nbody model: keep\n");
+        assert!(set_agent_model(&agents, "plain", "sonnet").unwrap().is_empty());
+        assert_eq!(fs::read_to_string(agents.join("plain.md")).unwrap(), "---\nname: plain\nmodel: sonnet\n---\nbody\n");
+        assert_eq!(set_agent_model(&agents, "Explore", "sonnet").unwrap().len(), 1);
+        assert!(fs::read_to_string(agents.join("searcher.md.iron-evolve-backup")).unwrap().contains("model: inherit"));
+    }
+
+    #[test]
     fn replaced_files_keep_their_private_mode() {
         use std::os::unix::fs::PermissionsExt;
         let (dir, _root, claude_json) = fixture();
@@ -497,6 +577,7 @@ mod tests {
             created_at: "2026-11-28T00:00:00Z".into(),
             decided_at: None,
             baseline_startup_median: None,
+            note: None,
         }]).unwrap();
         let out = decide(&db, &root, &dir.path().join(".claude.json"), &["skill_hide:idle-skill".into()], true).unwrap();
         assert_eq!(out["decided"][0], "skill_hide:idle-skill");
