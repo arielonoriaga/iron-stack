@@ -43,7 +43,43 @@ export function cropRectForImage(
   };
 }
 
-export async function captureViewport(wc: WebContents, rect: Rectangle | undefined, offscreen: boolean): Promise<NativeImage> {
+const FRESH_FRAME_TIMEOUT_MS = 1000;
+
+export interface CapturePaintHold {
+  acquire(): { wasPaused: boolean };
+  release(): void;
+}
+
+function nextPaint(wc: WebContents, timeoutMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      wc.removeListener('paint', done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    wc.once('paint', done);
+    wc.invalidate();
+  });
+}
+
+export async function captureViewport(
+  wc: WebContents,
+  rect: Rectangle | undefined,
+  offscreen: boolean,
+  paintHold?: CapturePaintHold,
+): Promise<NativeImage> {
+  if (!paintHold) return captureFrame(wc, rect, offscreen);
+  const { wasPaused } = paintHold.acquire();
+  try {
+    if (wasPaused) await nextPaint(wc, FRESH_FRAME_TIMEOUT_MS);
+    return await captureFrame(wc, rect, offscreen);
+  } finally {
+    paintHold.release();
+  }
+}
+
+async function captureFrame(wc: WebContents, rect: Rectangle | undefined, offscreen: boolean): Promise<NativeImage> {
   if (!rect) return wc.capturePage();
   if (!offscreen) return wc.capturePage(rect);
   const full = await wc.capturePage();

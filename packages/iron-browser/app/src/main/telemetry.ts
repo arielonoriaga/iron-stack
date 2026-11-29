@@ -2,6 +2,7 @@ import { app, ipcMain, type IpcMainEvent, type WebContents } from 'electron';
 import type {
   ConsoleEntry,
   FrameStats,
+  GpuStatusSummary,
   NetworkEntry,
   TabEmulationSummary,
   TelemetrySnapshot,
@@ -17,7 +18,14 @@ import {
   type IncidentGroupingOptions,
 } from '../shared/incident-grouping';
 import { buildGpuTelemetrySeparation } from '../shared/perf-trace';
+import { classifyGpuStatus, UNKNOWN_GPU_STATUS, withObservedGlRenderer } from '../shared/gpu-status';
 import { DebuggerCoordinator } from './debugger-coordinator';
+import {
+  accountProcessMemory,
+  readSmapsRollups,
+  type ProcessUsage,
+  type SmapsRollupReadings,
+} from './process-memory';
 
 export interface ActiveTabTarget {
   tabId: string;
@@ -40,7 +48,53 @@ export interface TelemetryServiceOptions {
     tsMs: number;
   }) => void;
   pollWebGl?: (wc: WebContents) => Promise<WebGlViewportSummary | null>;
+  isTraceActive?: () => boolean;
+  metricsDemandMs?: number;
+  readProcessMemory?: (pids: readonly number[]) => Promise<SmapsRollupReadings>;
+  gpuStatusSource?: GpuStatusSource;
 }
+
+export interface GpuStatusSource {
+  read(): Promise<{ featureStatus: unknown; gpuInfo: unknown }>;
+  subscribe(onChange: (gpuInfoSettled: boolean) => void): () => void;
+}
+
+export interface TelemetryDemand {
+  windowFocused: boolean;
+  traceActive: boolean;
+  msSinceMetricsRead: number | null;
+  metricsDemandMs: number;
+}
+
+export interface AttentionWindow {
+  isVisible?: () => boolean;
+  isFocused?: () => boolean;
+}
+
+export function isWindowAttended(win: AttentionWindow): boolean {
+  return (win.isVisible?.() ?? true) && (win.isFocused?.() ?? true);
+}
+
+export function isTelemetryDemanded(demand: TelemetryDemand): boolean {
+  return (
+    demand.windowFocused ||
+    demand.traceActive ||
+    (demand.msSinceMetricsRead !== null && demand.msSinceMetricsRead <= demand.metricsDemandMs)
+  );
+}
+
+const electronGpuStatusSource: GpuStatusSource = {
+  read: async () => ({
+    featureStatus: app.getGPUFeatureStatus(),
+    gpuInfo: await app.getGPUInfo('basic'),
+  }),
+  subscribe: (onChange) => {
+    const onGpuInfoUpdate = () => onChange(true);
+    app.on('gpu-info-update', onGpuInfoUpdate);
+    void app.whenReady().then(() => onChange(false));
+    return () => app.removeListener?.('gpu-info-update', onGpuInfoUpdate);
+  },
+};
 
 const MAX_CONSOLE_ENTRIES = 400;
 const MAX_NETWORK_ENTRIES = 1000;
@@ -51,6 +105,8 @@ const MAX_RAF_RECENT_SAMPLES = 30;
 export const ACTIVE_POLL_INTERVAL_MS = 2000;
 export const BLUR_POLL_INTERVAL_MS = 5000;
 export const RAF_STATS_TTL_MS = 5000;
+export const METRICS_DEMAND_WINDOW_MS = 30_000;
+const RAF_BURST_MAX_MS = 1000;
 
 function sanitizeFrameStats(raw: unknown): FrameStats | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -91,7 +147,10 @@ function sanitizeFrameStats(raw: unknown): FrameStats | null {
 }
 
 export class TelemetryService {
-  private readonly rafByWcId = new Map<number, { stats: FrameStats; updatedAtMs: number }>();
+  private readonly rafByWcId = new Map<
+    number,
+    { stats: FrameStats; updatedAtMs: number; ttlMs: number }
+  >();
   private readonly webglByWcId = new Map<number, WebGlViewportSummary | null>();
   private readonly cdpPerfByWcId = new Map<
     number,
@@ -116,6 +175,10 @@ export class TelemetryService {
   private readonly blurPollMs: number;
   private readonly onBusEvent?: TelemetryServiceOptions['onBusEvent'];
   private readonly pollWebGl?: TelemetryServiceOptions['pollWebGl'];
+  private readonly isTraceActive: () => boolean;
+  private readonly metricsDemandMs: number;
+  private readonly readProcessMemory: (pids: readonly number[]) => Promise<SmapsRollupReadings>;
+  private readonly gpuStatusSource: GpuStatusSource;
   private readonly rafListener: (ev: IpcMainEvent, rawStats: unknown) => void;
   private nextConsoleId = 1;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -124,6 +187,12 @@ export class TelemetryService {
   private throttled = false;
   private paused = false;
   private lastSnapshot: TelemetrySnapshot;
+  private lastMetricsReadAtMs: number | null = null;
+  private scheduledIntervalMs: number | null = null;
+  private rafIntervalMs: number;
+  private gpuStatus: GpuStatusSummary = UNKNOWN_GPU_STATUS;
+  private gpuInfoSettled = false;
+  private unsubscribeGpuStatus: (() => void) | null = null;
 
   constructor(
     private readonly getActiveTarget: () => ActiveTabTarget | null,
@@ -138,6 +207,11 @@ export class TelemetryService {
     this.blurPollMs = opts.blurPollMs ?? BLUR_POLL_INTERVAL_MS;
     this.onBusEvent = opts.onBusEvent;
     this.pollWebGl = opts.pollWebGl;
+    this.isTraceActive = opts.isTraceActive ?? (() => false);
+    this.metricsDemandMs = opts.metricsDemandMs ?? METRICS_DEMAND_WINDOW_MS;
+    this.readProcessMemory = opts.readProcessMemory ?? ((pids) => readSmapsRollups(pids));
+    this.gpuStatusSource = opts.gpuStatusSource ?? electronGpuStatusSource;
+    this.rafIntervalMs = this.activePollMs;
     const initGpu = buildGpuTelemetrySeparation(0, 0, null);
     this.lastSnapshot = {
       timestampMs: this.now(),
@@ -150,6 +224,9 @@ export class TelemetryService {
       },
       gpuMemoryMb: 0,
       totalMemoryMb: 0,
+      totalPrivateMb: null,
+      memorySource: 'workingSet',
+      gpu: this.gpuStatus,
       portrait: null,
       landscape: null,
       consoleErrorCount: 0,
@@ -161,7 +238,11 @@ export class TelemetryService {
       if (!this.isManagedWebContents(ev.sender.id)) return;
       const stats = sanitizeFrameStats(rawStats);
       if (!stats) return;
-      this.rafByWcId.set(ev.sender.id, { stats, updatedAtMs: this.now() });
+      this.rafByWcId.set(ev.sender.id, {
+        stats,
+        updatedAtMs: this.now(),
+        ttlMs: Math.max(this.rafTtlMs, this.rafIntervalMs + RAF_BURST_MAX_MS),
+      });
     };
     ipcMain.on('iron:raf-stats', this.rafListener);
   }
@@ -175,12 +256,15 @@ export class TelemetryService {
 
   private scheduleNextPoll(): void {
     this.clearPollTimer();
+    this.scheduledIntervalMs = null;
     if (!this.started || this.paused) return;
-    const intervalMs = this.throttled ? this.blurPollMs : this.activePollMs;
+    const intervalMs = this.getPollIntervalMs();
+    this.scheduledIntervalMs = intervalMs;
+    this.sendRafInterval(intervalMs);
     this.timer = setTimeout(() => {
       this.timer = null;
       if (!this.started || this.paused) return;
-      void this.sampleOnce().finally(() => {
+      void this.samplePoll().finally(() => {
         if (this.started && !this.paused) {
           this.scheduleNextPoll();
         }
@@ -188,9 +272,41 @@ export class TelemetryService {
     }, intervalMs);
   }
 
+  private sendRafInterval(intervalMs: number): void {
+    this.rafIntervalMs = intervalMs;
+    const target = this.getActiveTarget();
+    for (const wc of [target?.portraitWc, target?.landscapeWc]) {
+      if (wc && !wc.isDestroyed()) wc.send('iron:raf-interval', intervalMs);
+    }
+  }
+
+  refreshPollRate(): void {
+    if (!this.started || this.paused) return;
+    if (this.getPollIntervalMs() !== this.scheduledIntervalMs) {
+      this.scheduleNextPoll();
+    }
+  }
+
+  private async refreshGpuStatus(): Promise<void> {
+    try {
+      const { featureStatus, gpuInfo } = await this.gpuStatusSource.read();
+      this.gpuStatus = classifyGpuStatus(featureStatus, gpuInfo, this.gpuInfoSettled);
+    } catch {
+      this.gpuStatus = { ...this.gpuStatus, renderer: 'unknown' };
+    }
+  }
+
+  getGpuStatus(): GpuStatusSummary {
+    return this.gpuStatus;
+  }
+
   start(): void {
     if (this.started) return;
     this.started = true;
+    this.unsubscribeGpuStatus ??= this.gpuStatusSource.subscribe((gpuInfoSettled) => {
+      if (gpuInfoSettled) this.gpuInfoSettled = true;
+      void this.refreshGpuStatus();
+    });
     this.scheduleNextPoll();
   }
 
@@ -201,6 +317,8 @@ export class TelemetryService {
 
   dispose(): void {
     this.stop();
+    this.unsubscribeGpuStatus?.();
+    this.unsubscribeGpuStatus = null;
     if (typeof ipcMain.off === 'function') {
       ipcMain.off('iron:raf-stats', this.rafListener);
     } else {
@@ -219,9 +337,7 @@ export class TelemetryService {
   setThrottled(throttled: boolean): void {
     if (this.throttled === throttled) return;
     this.throttled = throttled;
-    if (this.started && !this.paused) {
-      this.scheduleNextPoll();
-    }
+    this.refreshPollRate();
   }
 
   setPaused(paused: boolean): void {
@@ -235,7 +351,7 @@ export class TelemetryService {
     if (paused) {
       this.onSnapshot(this.lastSnapshot);
     } else {
-      void this.sampleOnce().finally(() => {
+      void this.samplePoll().finally(() => {
         if (this.started && !this.paused) {
           this.scheduleNextPoll();
         }
@@ -251,14 +367,21 @@ export class TelemetryService {
     return this.throttled;
   }
 
-  getPollIntervalMs(): number {
-    return this.throttled ? this.blurPollMs : this.activePollMs;
+  getPollIntervalMs(nowMs = this.now()): number {
+    const demanded = isTelemetryDemanded({
+      windowFocused: !this.throttled,
+      traceActive: this.isTraceActive(),
+      msSinceMetricsRead:
+        this.lastMetricsReadAtMs === null ? null : nowMs - this.lastMetricsReadAtMs,
+      metricsDemandMs: this.metricsDemandMs,
+    });
+    return demanded ? this.activePollMs : this.blurPollMs;
   }
 
   pruneStaleRafStats(nowMs = this.now()): number {
     let pruned = 0;
     for (const [wcId, entry] of this.rafByWcId.entries()) {
-      if (nowMs - entry.updatedAtMs > this.rafTtlMs) {
+      if (nowMs - entry.updatedAtMs > entry.ttlMs) {
         this.rafByWcId.delete(wcId);
         pruned += 1;
       }
@@ -746,12 +869,12 @@ export class TelemetryService {
   private buildViewportMetrics(
     role: ViewportRole,
     wc: WebContents | null,
-    metricsByPid: Map<number, { cpu: number; memMb: number }>,
+    usageByPid: ReadonlyMap<number, ProcessUsage>,
     nowMs = this.now(),
   ): ViewportMetrics | null {
     if (!wc || wc.isDestroyed()) return null;
     const pid = wc.getOSProcessId();
-    const proc = metricsByPid.get(pid) ?? { cpu: 0, memMb: 0 };
+    const proc = usageByPid.get(pid) ?? { cpu: 0, memMb: 0, privateMb: null };
     const perf = this.cdpPerfByWcId.get(wc.id) ?? {
       jsHeapUsedMb: 0,
       domNodes: 0,
@@ -760,7 +883,7 @@ export class TelemetryService {
     };
     const rafEntry = this.rafByWcId.get(wc.id);
     const raf =
-      rafEntry && nowMs - rafEntry.updatedAtMs <= this.rafTtlMs
+      rafEntry && nowMs - rafEntry.updatedAtMs <= rafEntry.ttlMs
         ? rafEntry.stats
         : {
             fps: 0,
@@ -773,6 +896,7 @@ export class TelemetryService {
       pid,
       cpuPercent: proc.cpu,
       memoryMb: proc.memMb,
+      privateMb: proc.privateMb,
       jsHeapUsedMb: perf.jsHeapUsedMb,
       domNodes: perf.domNodes,
       layoutCount: perf.layoutCount,
@@ -798,6 +922,16 @@ export class TelemetryService {
   }
 
   sampleOnce(): Promise<TelemetrySnapshot> {
+    this.noteMetricsDemand();
+    return this.samplePoll();
+  }
+
+  private noteMetricsDemand(): void {
+    this.lastMetricsReadAtMs = this.now();
+    this.refreshPollRate();
+  }
+
+  private samplePoll(): Promise<TelemetrySnapshot> {
     if (this.sampleInFlight) {
       return this.sampleInFlight;
     }
@@ -811,6 +945,7 @@ export class TelemetryService {
   }
 
   sampleTargetOnce(target: ActiveTabTarget): Promise<TelemetrySnapshot> {
+    this.noteMetricsDemand();
     return this.doSampleTarget(target, false);
   }
 
@@ -832,21 +967,9 @@ export class TelemetryService {
     ]);
 
     const appMetrics = app.getAppMetrics();
-    const metricsByPid = new Map<number, { cpu: number; memMb: number }>();
-    let gpuCpuPercent = 0;
-    let gpuMemoryMb = 0;
-    let totalMemoryMb = 0;
-
-    for (const m of appMetrics) {
-      const cpu = Math.round(m.cpu.percentCPUUsage * 10) / 10;
-      const memMb = Math.round((m.memory.workingSetSize / 1024) * 10) / 10;
-      totalMemoryMb += memMb;
-      metricsByPid.set(m.pid, { cpu, memMb });
-      if (m.type === 'GPU') {
-        gpuCpuPercent = Math.round((gpuCpuPercent + cpu) * 10) / 10;
-        gpuMemoryMb = Math.round((gpuMemoryMb + memMb) * 10) / 10;
-      }
-    }
+    const readings = await this.readProcessMemory(appMetrics.map((m) => m.pid));
+    const memory = accountProcessMemory(appMetrics, readings);
+    const { gpuCpuPercent, gpuMemoryMb } = memory;
 
     const activeTabId = target?.tabId;
     let consoleErrorCount = 0;
@@ -862,6 +985,18 @@ export class TelemetryService {
 
     const sampleTimestamp = this.now();
     const gpuSep = buildGpuTelemetrySeparation(gpuCpuPercent, gpuMemoryMb, null);
+    const portrait = this.buildViewportMetrics(
+      'portrait',
+      target?.portraitWc ?? null,
+      memory.byPid,
+      sampleTimestamp,
+    );
+    const landscape = this.buildViewportMetrics(
+      'landscape',
+      target?.landscapeWc ?? null,
+      memory.byPid,
+      sampleTimestamp,
+    );
     const snapshot: TelemetrySnapshot = {
       timestampMs: sampleTimestamp,
       gpuCpuPercent,
@@ -872,19 +1007,15 @@ export class TelemetryService {
         gpuExecutionTimeMs: gpuSep.gpuExecutionTimeLabel,
       },
       gpuMemoryMb,
-      totalMemoryMb: Math.round(totalMemoryMb * 10) / 10,
-      portrait: this.buildViewportMetrics(
-        'portrait',
-        target?.portraitWc ?? null,
-        metricsByPid,
-        sampleTimestamp,
+      totalMemoryMb: memory.totalMemoryMb,
+      totalPrivateMb: memory.totalPrivateMb,
+      memorySource: memory.memorySource,
+      gpu: withObservedGlRenderer(
+        this.gpuStatus,
+        landscape?.webgl?.renderer ?? portrait?.webgl?.renderer,
       ),
-      landscape: this.buildViewportMetrics(
-        'landscape',
-        target?.landscapeWc ?? null,
-        metricsByPid,
-        sampleTimestamp,
-      ),
+      portrait,
+      landscape,
       consoleErrorCount,
       failedNetworkCount,
       paused: this.paused,

@@ -2276,7 +2276,8 @@ function setupWsMuxBridge(): void {
 }
 
 function setupRafMonitor(): void {
-  const BURST_INTERVAL_MS = 2000;
+  const MIN_BURST_INTERVAL_MS = 250;
+  const MAX_BURST_INTERVAL_MS = 60_000;
   const BURST_TARGET_SAMPLES = 15;
   const BURST_MIN_DURATION_MS = 250;
   const BURST_MAX_DURATION_MS = 550;
@@ -2288,6 +2289,7 @@ function setupRafMonitor(): void {
   let burstSamples = 0;
   let rafId: number | null = null;
   let burstTimer: ReturnType<typeof setTimeout> | null = null;
+  let burstIntervalMs = 2000;
 
   const clearBurstTimer = () => {
     if (burstTimer !== null) {
@@ -2342,7 +2344,7 @@ function setupRafMonitor(): void {
       lastTs = 0;
       emitStats();
       clearBurstTimer();
-      burstTimer = setTimeout(startBurst, BURST_INTERVAL_MS);
+      burstTimer = setTimeout(startBurst, burstIntervalMs);
       return;
     }
 
@@ -2357,6 +2359,18 @@ function setupRafMonitor(): void {
     burstStartTs = 0;
     rafId = window.requestAnimationFrame(tick);
   };
+
+  ipcRenderer.on('iron:raf-interval', (_ev, rawIntervalMs: unknown) => {
+    const requested = Number(rawIntervalMs);
+    if (!Number.isFinite(requested)) return;
+    const next = Math.min(MAX_BURST_INTERVAL_MS, Math.max(MIN_BURST_INTERVAL_MS, requested));
+    const speedsUp = next < burstIntervalMs;
+    burstIntervalMs = next;
+    if (speedsUp && burstTimer !== null) {
+      clearBurstTimer();
+      burstTimer = setTimeout(startBurst, burstIntervalMs);
+    }
+  });
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {

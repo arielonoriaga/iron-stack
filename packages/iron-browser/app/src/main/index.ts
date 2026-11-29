@@ -237,9 +237,15 @@ export interface ShortcutTarget {
     | 'createTab'
     | 'reopenClosedTab'
     | 'getActiveTab'
+    | 'selectTab'
     | 'closeTab'
     | 'setDockOpen'
     | 'reload'
+    | 'reloadTab'
+    | 'stopLoading'
+    | 'goBack'
+    | 'goForward'
+    | 'findNextMatch'
   > & {
     toggleAgentDock?: () => unknown;
     zoomIn?: () => unknown;
@@ -248,8 +254,205 @@ export interface ShortcutTarget {
     isFindOpen?: () => boolean;
     closeFindBar?: () => void;
   } | null;
-  mainWindow: Pick<BrowserWindowType, 'webContents'> | null;
+  mainWindow: Pick<BrowserWindowType, 'webContents' | 'isFullScreen' | 'setFullScreen'> | null;
+  inputSource?: 'shell' | 'page';
 }
+
+type ShortcutTabManager = NonNullable<ShortcutTarget['tabManager']>;
+type ShortcutWindow = NonNullable<ShortcutTarget['mainWindow']>;
+
+interface ShortcutKey {
+  fromShell: boolean;
+  input: Electron.Input;
+  mgr: ShortcutTabManager;
+  win: ShortcutWindow;
+  ctrl: boolean;
+  key: string;
+}
+
+function selectTabByOffset(mgr: ShortcutTabManager, offset: number): void {
+  const { tabs, activeTabId } = mgr.getShellState();
+  if (tabs.length === 0) return;
+  const current = Math.max(0, tabs.findIndex((t) => t.id === activeTabId));
+  const next = tabs[(current + offset + tabs.length) % tabs.length];
+  if (next) mgr.selectTab(next.id);
+}
+
+function selectTabByDigit(mgr: ShortcutTabManager, digit: number): void {
+  const { tabs } = mgr.getShellState();
+  const target = digit === 9 ? tabs[tabs.length - 1] : tabs[digit - 1];
+  if (target) mgr.selectTab(target.id);
+}
+
+function isActiveTabLoading(mgr: ShortcutTabManager): boolean {
+  const { tabs, activeTabId } = mgr.getShellState();
+  return tabs.some((t) => t.id === activeTabId && t.loading);
+}
+
+function handleAgentDockKey({ input, mgr, ctrl, key }: ShortcutKey): boolean {
+  if (!ctrl || input.shift || (key !== '`' && input.code !== 'Backquote')) return false;
+  if (typeof mgr.toggleAgentDock !== 'function') return false;
+  mgr.toggleAgentDock();
+  return true;
+}
+
+function handleFindKeys({ input, mgr, win, ctrl, key }: ShortcutKey): boolean {
+  if (ctrl && !input.shift && !input.alt && key === 'f') {
+    win.webContents.focus();
+    win.webContents.send('shell:open-find');
+    return true;
+  }
+  const findOpen = mgr.isFindOpen?.() ?? false;
+  const findStep = !input.alt && ((!ctrl && key === 'f3') || (ctrl && key === 'g'));
+  if (findStep && findOpen) {
+    mgr.findNextMatch(!input.shift);
+    return true;
+  }
+  return false;
+}
+
+function handleEscapeKey({ fromShell, input, mgr, ctrl, key }: ShortcutKey): boolean {
+  if (ctrl || input.shift || input.alt || key !== 'escape') return false;
+  if (mgr.isFindOpen?.()) {
+    mgr.closeFindBar?.();
+    return true;
+  }
+  if (!fromShell || !isActiveTabLoading(mgr)) return false;
+  mgr.stopLoading();
+  return true;
+}
+
+function handleZoomKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
+  if (!ctrl || input.alt) return false;
+  if (key === '=' || key === '+' || input.code === 'Equal' || input.code === 'NumpadAdd') {
+    mgr.zoomIn?.();
+    return true;
+  }
+  if (key === '-' || key === '_' || input.code === 'Minus' || input.code === 'NumpadSubtract') {
+    mgr.zoomOut?.();
+    return true;
+  }
+  if (!input.shift && (key === '0' || input.code === 'Digit0' || input.code === 'Numpad0')) {
+    mgr.zoomReset?.();
+    return true;
+  }
+  return false;
+}
+
+function handleTabSelectKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
+  if (!ctrl || input.alt) return false;
+  if (key === 'tab' || key === 'pagedown' || key === 'pageup') {
+    const backward = key === 'pageup' || (key === 'tab' && input.shift);
+    selectTabByOffset(mgr, backward ? -1 : 1);
+    return true;
+  }
+  const digitCode = /^Digit([1-9])$/.exec(input.code);
+  if (input.shift || !digitCode) return false;
+  selectTabByDigit(mgr, Number(digitCode[1]));
+  return true;
+}
+
+function handleHistoryKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
+  if (input.shift) return false;
+  const altArrow = input.alt && !ctrl;
+  const cmdBracket = input.meta && !input.control && !input.alt;
+  if ((altArrow && key === 'arrowleft') || (cmdBracket && key === '[')) {
+    mgr.goBack();
+    return true;
+  }
+  if ((altArrow && key === 'arrowright') || (cmdBracket && key === ']')) {
+    mgr.goForward();
+    return true;
+  }
+  return false;
+}
+
+function handleUrlBarKey({ input, win, ctrl, key }: ShortcutKey): boolean {
+  if (input.shift) return false;
+  const focusesUrlBar =
+    (ctrl && key === 'l') || (!ctrl && !input.alt && key === 'f6') || (!ctrl && input.alt && key === 'd');
+  if (!focusesUrlBar) return false;
+  win.webContents.focus();
+  win.webContents.send('shell:focus-url-bar');
+  return true;
+}
+
+function handleShellToggleKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
+  if (!ctrl) return false;
+  if (!input.shift && key === '\\') {
+    const state = mgr.getShellState();
+    mgr.setRailCollapsed(!state.railCollapsed);
+    return true;
+  }
+  if (input.shift && key === 'd') {
+    mgr.toggleDualMode();
+    return true;
+  }
+  if (!input.shift && key === 'm') {
+    mgr.toggleMirror();
+    return true;
+  }
+  return false;
+}
+
+function handleTabLifecycleKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
+  if (!ctrl) return false;
+  if (key === 't') {
+    if (input.shift) mgr.reopenClosedTab();
+    else mgr.createTab({ mode: 'dual' });
+    return true;
+  }
+  if (!input.shift && key === 'w') {
+    const active = mgr.getActiveTab();
+    if (active) mgr.closeTab(active.id);
+    return true;
+  }
+  return false;
+}
+
+function handleReloadKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
+  if (input.shift && !input.alt && ((ctrl && key === 'r') || key === 'f5')) {
+    void mgr.reloadTab({ ignoreCache: true });
+    return true;
+  }
+  if ((ctrl && !input.alt && key === 'r') || (!input.alt && key === 'f5')) {
+    void mgr.reload();
+    return true;
+  }
+  return false;
+}
+
+function handleDevToolsKeys({ input, mgr, ctrl, key }: ShortcutKey): boolean {
+  if (key === 'f12' || (ctrl && input.shift && key === 'i')) {
+    const state = mgr.getShellState();
+    mgr.setDockOpen(!state.dockOpen);
+    return true;
+  }
+  if (!ctrl || !input.shift || input.alt || key !== 'j') return false;
+  mgr.setDockOpen(true);
+  return true;
+}
+
+function handleFullScreenKey({ input, win, ctrl, key }: ShortcutKey): boolean {
+  if (ctrl || input.alt || key !== 'f11') return false;
+  win.setFullScreen(!win.isFullScreen());
+  return true;
+}
+
+const SHORTCUT_HANDLERS: ReadonlyArray<(k: ShortcutKey) => boolean> = [
+  handleAgentDockKey,
+  handleFindKeys,
+  handleEscapeKey,
+  handleZoomKeys,
+  handleTabSelectKeys,
+  handleHistoryKeys,
+  handleShellToggleKeys,
+  handleUrlBarKey,
+  handleTabLifecycleKeys,
+  handleReloadKeys,
+  handleDevToolsKeys,
+  handleFullScreenKey,
+];
 
 export function dispatchGlobalShortcut(
   input: Electron.Input,
@@ -259,89 +462,21 @@ export function dispatchGlobalShortcut(
   if (!mgr || !win) return false;
   const ctrl = input.control || input.meta;
   const key = input.key.toLowerCase();
+  const shortcut: ShortcutKey = { fromShell: deps.inputSource === 'shell', input, mgr, win, ctrl, key };
+  return SHORTCUT_HANDLERS.some((handle) => handle(shortcut));
+}
 
-  if (ctrl && !input.shift && (key === '`' || input.code === 'Backquote')) {
-    if (typeof mgr.toggleAgentDock === 'function') {
-      mgr.toggleAgentDock();
-      return true;
-    }
-  }
-
-  if (ctrl && !input.shift && !input.alt && key === 'f') {
-    win.webContents.focus();
-    win.webContents.send('shell:open-find');
+export function dispatchAppCommand(
+  command: string,
+  mgr: Pick<TabManager, 'goBack' | 'goForward'> | null,
+): boolean {
+  if (!mgr) return false;
+  if (command === 'browser-backward') {
+    mgr.goBack();
     return true;
   }
-  if (!ctrl && !input.shift && !input.alt && key === 'escape') {
-    if (mgr.isFindOpen?.()) {
-      mgr.closeFindBar?.();
-      return true;
-    }
-  }
-  if (
-    ctrl &&
-    !input.alt &&
-    (key === '=' || key === '+' || input.code === 'Equal' || input.code === 'NumpadAdd')
-  ) {
-    mgr.zoomIn?.();
-    return true;
-  }
-  if (
-    ctrl &&
-    !input.alt &&
-    (key === '-' || key === '_' || input.code === 'Minus' || input.code === 'NumpadSubtract')
-  ) {
-    mgr.zoomOut?.();
-    return true;
-  }
-  if (
-    ctrl &&
-    !input.shift &&
-    !input.alt &&
-    (key === '0' || input.code === 'Digit0' || input.code === 'Numpad0')
-  ) {
-    mgr.zoomReset?.();
-    return true;
-  }
-
-  if (ctrl && !input.shift && key === '\\') {
-    const state = mgr.getShellState();
-    mgr.setRailCollapsed(!state.railCollapsed);
-    return true;
-  }
-  if (ctrl && !input.shift && key === 'l') {
-    win.webContents.focus();
-    win.webContents.send('shell:focus-url-bar');
-    return true;
-  }
-  if (ctrl && input.shift && key === 'd') {
-    mgr.toggleDualMode();
-    return true;
-  }
-  if (ctrl && !input.shift && key === 'm') {
-    mgr.toggleMirror();
-    return true;
-  }
-  if (ctrl && !input.shift && key === 't') {
-    mgr.createTab({ mode: 'dual' });
-    return true;
-  }
-  if (ctrl && input.shift && key === 't') {
-    mgr.reopenClosedTab();
-    return true;
-  }
-  if (ctrl && !input.shift && key === 'w') {
-    const active = mgr.getActiveTab();
-    if (active) mgr.closeTab(active.id);
-    return true;
-  }
-  if ((ctrl && !input.alt && key === 'r') || (!input.alt && key === 'f5')) {
-    void mgr.reload();
-    return true;
-  }
-  if (key === 'f12' || (ctrl && input.shift && key === 'i')) {
-    const state = mgr.getShellState();
-    mgr.setDockOpen(!state.dockOpen);
+  if (command === 'browser-forward') {
+    mgr.goForward();
     return true;
   }
   return false;
@@ -349,6 +484,10 @@ export function dispatchGlobalShortcut(
 
 function handleGlobalShortcut(input: Electron.Input): boolean {
   return dispatchGlobalShortcut(input, { tabManager, mainWindow });
+}
+
+function handleShellShortcut(input: Electron.Input): boolean {
+  return dispatchGlobalShortcut(input, { tabManager, mainWindow, inputSource: 'shell' });
 }
 
 export function registerIpcHandlers(
@@ -753,9 +892,12 @@ async function createMainWindow(): Promise<void> {
   });
 
   win.webContents.on('before-input-event', (event, input) => {
-    if (input.type === 'keyDown' && handleGlobalShortcut(input)) {
+    if (input.type === 'keyDown' && handleShellShortcut(input)) {
       event.preventDefault();
     }
+  });
+  win.on('app-command', (_event, command) => {
+    dispatchAppCommand(command, tabManager);
   });
 
   const mgr = new TabManager(win, mirrorPreloadPath, handleGlobalShortcut, scheduleSessionSave, {

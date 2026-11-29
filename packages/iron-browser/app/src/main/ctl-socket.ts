@@ -879,6 +879,11 @@ export class ControlSocketServer {
           maxDurationMs:
             typeof params.max_duration_ms === 'number' ? params.max_duration_ms : undefined,
           maxFrames: typeof params.max_frames === 'number' ? params.max_frames : undefined,
+          solo: params.solo === true,
+          viewport:
+            params.viewport === 'portrait' || params.viewport === 'landscape'
+              ? params.viewport
+              : undefined,
         });
       }
 

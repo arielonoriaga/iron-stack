@@ -471,7 +471,7 @@ pub fn definitions(hard_max_bytes: usize) -> Value {
         }),
         json!({
             "name": "browser_trace_start",
-            "description": "Start a short bounded rolling frame-time and User Timing (performance.mark / performance.measure) trace across Portrait and Landscape viewports, including active slow-device emulation metadata.",
+            "description": "Start a short bounded rolling frame-time and User Timing (performance.mark / performance.measure) trace across Portrait and Landscape viewports, including active slow-device emulation metadata. Also starts CDP Tracing on the measured viewport (default landscape) for presented-frame timing. solo=true pauses the other pane (debugger pause, plus paint override in hidden windows) and suspends mirror input replay until stop, tab close or max_duration_ms, so the measured pane is not perturbed by the shared GPU process/compositor.",
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
             "inputSchema": {
                 "type": "object",
@@ -479,13 +479,15 @@ pub fn definitions(hard_max_bytes: usize) -> Value {
                 "properties": {
                     "tab_id": tab_id,
                     "max_duration_ms": {"type": "integer", "minimum": 100, "maximum": 30000, "default": 15000},
-                    "max_frames": {"type": "integer", "minimum": 60, "maximum": 3600, "default": 1800}
+                    "max_frames": {"type": "integer", "minimum": 60, "maximum": 3600, "default": 1800},
+                    "solo": {"type": "boolean", "default": false},
+                    "viewport": {"type": "string", "enum": ["portrait", "landscape"]}
                 }
             }
         }),
         json!({
             "name": "browser_trace_stop",
-            "description": "Stop an active performance trace and return side-by-side frame durations, before/during/after mark breakdowns, active slow-device emulation state, and gpuProcessCpuPercent labeled separately from gpuExecutionTimeMs.",
+            "description": "Stop an active performance trace and return side-by-side frame durations (summary.source 'raf': main-thread requestAnimationFrame cadence), presented-frame timing from CDP tracing for the measured viewport (presented: {fps, p50Ms, p95Ms, droppedFrames, partialFrames, gpuTaskMs, source 'cdp-tracing'}, or presented null with presentedReason), before/during/after mark breakdowns, solo {pausedViewport, restored} when solo was requested, active slow-device emulation state, and gpuProcessCpuPercent labeled separately from gpuExecutionTimeMs.",
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
             "inputSchema": {
                 "type": "object",

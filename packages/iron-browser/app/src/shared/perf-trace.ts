@@ -55,9 +55,9 @@ export const MAX_TRACE_MARKS = 256;
 export const MAX_TRACE_DURATION_MS = 30_000;
 const STALL_MIN_WINDOW_MS = 1000;
 const STALL_COVERAGE = 0.5;
-const MAX_FPS = 240;
+export const MAX_FPS = 240;
 
-function round1(n: number): number {
+export function round1(n: number): number {
   return Math.round(n * 10) / 10;
 }
 
@@ -224,4 +224,8 @@ export function buildGpuTelemetrySeparation(
         ? 'Hardware GPU frame execution time (ms)'
         : 'Unavailable from OS process metrics (requires WebGPU timestamp-query / driver counter; kept null so reports never conflate GPU-process CPU % with GPU execution time)',
   };
+}
+
+export function recordOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }

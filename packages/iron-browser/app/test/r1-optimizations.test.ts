@@ -83,6 +83,9 @@ class FakeWebContents extends EventEmitter {
   suppressOpenDevTools = false;
   reloadCalls = 0;
   reloadIgnoringCacheCalls = 0;
+  painting = true;
+  startPaintingCalls = 0;
+  stopPaintingCalls = 0;
   loadUrlCalls: string[] = [];
   inspectCalls: Array<{ x: number; y: number }> = [];
   windowOpenHandler: ((details: { url: string }) => { action: string }) | null = null;
@@ -114,6 +117,30 @@ class FakeWebContents extends EventEmitter {
 
   isLoading(): boolean {
     return this.loading;
+  }
+
+  isPainting(): boolean {
+    return this.painting;
+  }
+
+  startPainting(): void {
+    this.painting = true;
+    this.startPaintingCalls += 1;
+  }
+
+  stopPainting(): void {
+    this.painting = false;
+    this.stopPaintingCalls += 1;
+  }
+
+  frameRate = 60;
+
+  setFrameRate(fps: number): void {
+    this.frameRate = fps;
+  }
+
+  getFrameRate(): number {
+    return this.frameRate;
   }
 
   isCurrentlyAudible(): boolean {
@@ -157,6 +184,17 @@ class FakeWebContents extends EventEmitter {
 
   reloadIgnoringCache(): void {
     this.reloadIgnoringCacheCalls += 1;
+  }
+
+  stopCalls = 0;
+  stop(): void {
+    this.stopCalls += 1;
+  }
+
+  findCalls: Array<{ text: string; opts: unknown }> = [];
+  findInPage(text: string, opts: unknown): number {
+    this.findCalls.push({ text, opts });
+    return this.findCalls.length;
   }
 
   setDevToolsWebContents(_wc: FakeWebContents): void {}
@@ -748,7 +786,7 @@ describe('TabManager R1 Lazy DevTools, Lazy Restored Tabs, autoSleep, blur/focus
     }
   });
 
-  test('F12 cache-clearing reload() and reload shortcuts (Ctrl+R, Cmd+R, F5, Ctrl+Shift+R, Cmd+Shift+R)', async () => {
+  test('F12 cache-clearing reload() and reload shortcuts (Ctrl+R, Cmd+R, F5 reload; Ctrl+Shift+R, Cmd+Shift+R hard-reload)', async () => {
     const win = new FakeBrowserWindow();
     const mgr = new TabManager(win as never, '/app/mirror-preload.js', () => false);
     try {
@@ -779,7 +817,16 @@ describe('TabManager R1 Lazy DevTools, Lazy Restored Tabs, autoSleep, blur/focus
 
       // Shortcut dispatcher
       let reloadCalls = 0;
+      const hardReloads: unknown[] = [];
       const fakeMgr = {
+        selectTab: () => mgr.getShellState(),
+        goBack: () => {},
+        goForward: () => {},
+        stopLoading: () => {},
+        findNextMatch: () => {},
+        reloadTab: async (opts?: { tabId?: string; ignoreCache?: boolean }) => {
+          hardReloads.push(opts);
+        },
         getShellState: () => mgr.getShellState(),
         setRailCollapsed: () => mgr.getShellState(),
         toggleDualMode: () => mgr.getShellState(),
@@ -814,11 +861,55 @@ describe('TabManager R1 Lazy DevTools, Lazy Restored Tabs, autoSleep, blur/focus
       expect(dispatchGlobalShortcut(mkInput({ meta: true, key: 'r' }), { tabManager: fakeMgr, mainWindow: win as never })).toBe(true);
       expect(dispatchGlobalShortcut(mkInput({ meta: true, shift: true, key: 'r' }), { tabManager: fakeMgr, mainWindow: win as never })).toBe(true);
       expect(dispatchGlobalShortcut(mkInput({ key: 'F5' }), { tabManager: fakeMgr, mainWindow: win as never })).toBe(true);
-      expect(reloadCalls).toBe(5);
+      expect(reloadCalls).toBe(3);
+      expect(hardReloads).toEqual([{ ignoreCache: true }, { ignoreCache: true }]);
 
       expect(dispatchGlobalShortcut(mkInput({ alt: true, control: true, key: 'r' }), { tabManager: fakeMgr, mainWindow: win as never })).toBe(false);
       expect(dispatchGlobalShortcut(mkInput({ alt: true, key: 'F5' }), { tabManager: fakeMgr, mainWindow: win as never })).toBe(false);
-      expect(reloadCalls).toBe(5);
+      expect(reloadCalls).toBe(3);
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('stopLoading() stops both dual viewports of the active tab', () => {
+    const win = new FakeBrowserWindow();
+    const mgr = new TabManager(win as never, '/app/mirror-preload.js', () => false);
+    try {
+      mgr.createTab({ url: 'https://example.com', mode: 'dual' });
+      const active = mgr.getActiveTab()!;
+      const landscapeWc = mgr.getViewportWebContents(active.id, 'landscape') as unknown as FakeWebContents;
+      const portraitWc = mgr.getViewportWebContents(active.id, 'portrait') as unknown as FakeWebContents;
+      mgr.stopLoading();
+      expect(landscapeWc.stopCalls).toBe(1);
+      expect(portraitWc.stopCalls).toBe(1);
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('findNextMatch() repeats the last query as a follow-up search and is a no-op without one', () => {
+    const win = new FakeBrowserWindow();
+    const mgr = new TabManager(win as never, '/app/mirror-preload.js', () => false);
+    try {
+      mgr.createTab({ url: 'https://example.com', mode: 'single' });
+      const active = mgr.getActiveTab()!;
+      const wc = mgr.getViewportWebContents(active.id, 'landscape') as unknown as FakeWebContents;
+      mgr.findNextMatch(true);
+      expect(wc.findCalls).toEqual([]);
+
+      mgr.findInPage('needle');
+      mgr.findNextMatch(false);
+      mgr.findNextMatch(true);
+      expect(wc.findCalls.map((c) => c.opts)).toEqual([
+        { forward: true, findNext: true, matchCase: false },
+        { forward: false, findNext: false, matchCase: false },
+        { forward: true, findNext: false, matchCase: false },
+      ]);
+
+      mgr.findInPage('');
+      mgr.findNextMatch(true);
+      expect(wc.findCalls).toHaveLength(3);
     } finally {
       mgr.dispose();
     }
@@ -1534,5 +1625,402 @@ describe('clipped screenshots of offscreen viewports', () => {
     expect(cropRectForImage({ x: 690, y: 0, width: 590, height: 720 }, { width: 1280, height: 720 }, { width: 1280, height: 720 })).toEqual({ x: 690, y: 0, width: 590, height: 720 });
     expect(cropRectForImage({ x: 100, y: 50, width: 200, height: 100 }, { width: 2560, height: 1440 }, { width: 1280, height: 720 })).toEqual({ x: 200, y: 100, width: 400, height: 200 });
     expect(cropRectForImage({ x: 1200, y: 700, width: 500, height: 500 }, { width: 1280, height: 720 }, { width: 1280, height: 720 })).toEqual({ x: 1200, y: 700, width: 80, height: 20 });
+  });
+});
+
+describe('offscreen painting follows pane visibility', () => {
+  test('hidden-window tabs paint only while visible, and a paint override pins a pane until cleared', () => {
+    const win = new FakeBrowserWindow();
+    const mgr = new TabManager(win as never, '/app/mirror-preload.js', () => false, undefined, {
+      offscreenViewports: true,
+    });
+    try {
+      mgr.createTab({ url: 'https://a.example', mode: 'dual' });
+      const firstPortrait = mgr.getViewportWebContents(undefined, 'portrait') as unknown as FakeWebContents;
+      const firstLandscape = mgr.getViewportWebContents(undefined, 'landscape') as unknown as FakeWebContents;
+      expect(firstPortrait.isPainting()).toBe(true);
+      expect(firstLandscape.isPainting()).toBe(true);
+
+      mgr.createTab({ url: 'https://b.example', mode: 'dual' });
+      expect(firstPortrait.isPainting()).toBe(false);
+      expect(firstLandscape.isPainting()).toBe(false);
+      expect(firstLandscape.frameRate).toBe(1);
+      const activeLandscape = mgr.getViewportWebContents(undefined, 'landscape') as unknown as FakeWebContents;
+      expect(activeLandscape.isPainting()).toBe(true);
+
+      mgr.setPaintOverride(activeLandscape.id, false);
+      expect(activeLandscape.isPainting()).toBe(false);
+      mgr.setPaintOverride(firstLandscape.id, true);
+      expect(firstLandscape.isPainting()).toBe(true);
+
+      mgr.setPaintOverride(activeLandscape.id, null);
+      mgr.setPaintOverride(firstLandscape.id, null);
+      expect(activeLandscape.isPainting()).toBe(true);
+      expect(firstLandscape.isPainting()).toBe(false);
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('visible windows never toggle painting because Chromium already throttles hidden views', () => {
+    const win = new FakeBrowserWindow();
+    const mgr = new TabManager(win as never, '/app/mirror-preload.js', () => false);
+    try {
+      mgr.createTab({ url: 'https://a.example', mode: 'dual' });
+      const firstLandscape = mgr.getViewportWebContents(undefined, 'landscape') as unknown as FakeWebContents;
+      mgr.createTab({ url: 'https://b.example', mode: 'dual' });
+      expect(firstLandscape.stopPaintingCalls).toBe(0);
+      expect(firstLandscape.isPainting()).toBe(true);
+    } finally {
+      mgr.dispose();
+    }
+  });
+});
+
+describe('shell state during teardown', () => {
+  test('getShellState survives a view whose webContents is already released, as during a startup-error shutdown', () => {
+    const win = new FakeBrowserWindow();
+    const mgr = new TabManager(win as never, '/app/mirror-preload.js', () => false);
+    try {
+      mgr.createTab({ url: 'https://a.example', mode: 'dual' });
+      for (const view of createdViews) {
+        (view as unknown as { webContents: unknown }).webContents = undefined;
+      }
+      expect(() => mgr.getShellState()).not.toThrow();
+    } finally {
+      for (const view of createdViews) {
+        (view as unknown as { webContents: unknown }).webContents = new FakeWebContents();
+      }
+      mgr.dispose();
+    }
+  });
+});
+
+describe('solo performance traces', () => {
+  const recorded = JSON.parse(
+    require('node:fs').readFileSync(
+      require('node:path').resolve(import.meta.dir, 'fixtures/cdp-trace-chromium134-webgl.json'),
+      'utf8',
+    ),
+  ) as { rendererPid: number; events: Array<{ pid: number; args?: { data?: { renderer_pid?: number } } }> };
+
+  function replayTraceOnEnd(wc: FakeWebContents): void {
+    const pid = wc.getOSProcessId();
+    const events = recorded.events.map((e) => ({
+      ...e,
+      pid: e.pid === recorded.rendererPid ? pid : e.pid,
+      args:
+        e.args?.data?.renderer_pid === recorded.rendererPid
+          ? { ...e.args, data: { ...e.args.data, renderer_pid: pid } }
+          : e.args,
+    }));
+    let tracing = false;
+    wc.debugger.commandHandler = (method) => {
+      if (method === 'Tracing.start') {
+        if (tracing) throw new Error('Tracing has already been started (possibly in another tab).');
+        tracing = true;
+      }
+      if (method === 'Tracing.end') {
+        setTimeout(() => {
+          tracing = false;
+          wc.debugger.emit('message', {}, 'Tracing.dataCollected', { value: events });
+          wc.debugger.emit('message', {}, 'Tracing.tracingComplete', { dataLossOccurred: false });
+        }, 5);
+      }
+      return {};
+    };
+  }
+
+  function dualTab(opts?: { offscreenViewports?: boolean }) {
+    const win = new FakeBrowserWindow();
+    const mgr = new TabManager(win as never, '/app/mirror-preload.js', () => false, undefined, opts);
+    const tabId = mgr.createTab({ url: 'https://solo.example/', mode: 'dual' }).activeTabId!;
+    const landscape = mgr.getViewportWebContents(tabId, 'landscape') as unknown as FakeWebContents;
+    const portrait = mgr.getViewportWebContents(tabId, 'portrait') as unknown as FakeWebContents;
+    landscape.emit('did-finish-load');
+    portrait.emit('did-finish-load');
+    const domOps: Array<{ wcId: number; op: string }> = [];
+    mgr.mirrorRelay.queryDom = async (wc, op) => {
+      domOps.push({ wcId: wc.id, op });
+      return op === 'traceStop'
+        ? { ok: true, frames: [{ tMs: 16, dtMs: 16 }], marks: [], measures: [], durationMs: 100 }
+        : { ok: true };
+    };
+    replayTraceOnEnd(landscape);
+    return { mgr, tabId, landscape, portrait, domOps };
+  }
+
+  const methods = (wc: FakeWebContents) => wc.debugger.commands.map((c) => c.method);
+
+  test('solo pauses the other pane, suspends mirroring, and restores both on stop', async () => {
+    const { mgr, tabId, landscape, portrait, domOps } = dualTab();
+    try {
+      const started = await mgr.startPerfTrace({ tabId, solo: true });
+      expect(started.solo).toEqual({ pausedViewport: 'portrait', methods: ['debugger-pause'] });
+      expect(methods(portrait)).toEqual(expect.arrayContaining(['Debugger.enable', 'Debugger.pause']));
+      expect(methods(portrait)).not.toContain('Tracing.start');
+      expect(domOps.filter((d) => d.wcId === portrait.id)).toEqual([]);
+      expect(mgr.findByWebContentsId(landscape.id)?.mirrorEnabled).toBe(false);
+      expect(mgr.findByWebContentsId(portrait.id)?.mirrorEnabled).toBe(false);
+      const tracingStart = landscape.debugger.commands.find((c) => c.method === 'Tracing.start');
+      expect(
+        (tracingStart?.params?.traceConfig as { includedCategories: string[] }).includedCategories,
+      ).toEqual(expect.arrayContaining(['disabled-by-default-devtools.timeline.frame', 'gpu', 'viz']));
+
+      const stopped = (await mgr.stopPerfTrace({ tabId })) as {
+        solo: unknown;
+        viewports: Record<string, { summary: { source: string }; presented: { source: string; presentedFrames: number } | null }>;
+      };
+      expect(stopped.solo).toEqual({ pausedViewport: 'portrait', methods: ['debugger-pause'], restored: true });
+      expect(methods(portrait).filter((m) => m.startsWith('Debugger.')).slice(-2)).toEqual([
+        'Debugger.resume',
+        'Debugger.disable',
+      ]);
+      expect(mgr.findByWebContentsId(landscape.id)?.mirrorEnabled).toBe(true);
+      expect(Object.keys(stopped.viewports)).toEqual(['landscape']);
+      expect(stopped.viewports.landscape?.summary.source).toBe('raf');
+      expect(stopped.viewports.landscape?.presented?.source).toBe('cdp-tracing');
+      expect(stopped.viewports.landscape?.presented?.presentedFrames).toBe(76);
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('a non-solo dual trace pauses nothing and labels the untraced pane presented null with a reason', async () => {
+    const { mgr, tabId, portrait } = dualTab();
+    try {
+      const started = await mgr.startPerfTrace({ tabId });
+      expect(started).not.toHaveProperty('solo');
+      expect(methods(portrait)).not.toContain('Debugger.pause');
+      const stopped = (await mgr.stopPerfTrace({ tabId })) as {
+        viewports: Record<string, { presented: unknown; presentedReason?: string }>;
+      };
+      expect(stopped).not.toHaveProperty('solo');
+      expect(stopped.viewports.portrait?.presented).toBeNull();
+      expect(stopped.viewports.portrait?.presentedReason).toContain('landscape');
+      expect(stopped.viewports.landscape?.presented).not.toBeNull();
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('a tracing failure is reported as presented null, never fabricated', async () => {
+    const { mgr, tabId, landscape } = dualTab();
+    try {
+      landscape.debugger.commandHandler = (method) => {
+        if (method === 'Tracing.start') throw new Error('Tracing is already started');
+        return {};
+      };
+      await mgr.startPerfTrace({ tabId, viewport: 'landscape' });
+      const stopped = (await mgr.stopPerfTrace({ tabId })) as {
+        viewports: Record<string, { presented: unknown; presentedReason?: string }>;
+      };
+      expect(stopped.viewports.landscape?.presented).toBeNull();
+      expect(stopped.viewports.landscape?.presentedReason).toContain('Tracing is already started');
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('reaching the max duration restores the paused pane and mirroring before stop is called', async () => {
+    const { mgr, tabId, landscape, portrait } = dualTab();
+    try {
+      await mgr.startPerfTrace({ tabId, solo: true, maxDurationMs: 100 });
+      await new Promise((r) => setTimeout(r, 200));
+      expect(methods(portrait)).toContain('Debugger.resume');
+      expect(methods(landscape)).toContain('Tracing.end');
+      expect(mgr.findByWebContentsId(landscape.id)?.mirrorEnabled).toBe(true);
+      const stopped = await mgr.stopPerfTrace({ tabId });
+      expect(stopped.solo).toMatchObject({ pausedViewport: 'portrait', restored: true });
+      expect(methods(landscape).filter((m) => m === 'Tracing.end')).toHaveLength(1);
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('closing the tab mid-solo drops the trace without touching the destroyed panes', async () => {
+    const { mgr, tabId, landscape, portrait } = dualTab();
+    try {
+      mgr.createTab({ url: 'https://other.example/', mode: 'single' });
+      await mgr.startPerfTrace({ tabId, solo: true, maxDurationMs: 100 });
+      const commandsAtClose = [methods(landscape).length, methods(portrait).length];
+      mgr.closeTab(tabId);
+      await new Promise((r) => setTimeout(r, 200));
+      expect([methods(landscape).length, methods(portrait).length]).toEqual(commandsAtClose);
+      expect((mgr as unknown as { activeTracesByTab: Map<string, unknown> }).activeTracesByTab.size).toBe(0);
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('in hidden-window mode solo also pins the paused pane unpainted, then hands painting back', async () => {
+    const { mgr, tabId, portrait } = dualTab({ offscreenViewports: true });
+    try {
+      const started = await mgr.startPerfTrace({ tabId, solo: true, viewport: 'landscape' });
+      expect(started.solo).toEqual({ pausedViewport: 'portrait', methods: ['paint-override', 'debugger-pause'] });
+      expect(portrait.isPainting()).toBe(false);
+      await mgr.stopPerfTrace({ tabId });
+      expect(portrait.isPainting()).toBe(true);
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('measuring the portrait pane pauses landscape, and portrait is rejected on a single-pane tab', async () => {
+    const { mgr, tabId, landscape, portrait } = dualTab();
+    try {
+      replayTraceOnEnd(portrait);
+      const started = await mgr.startPerfTrace({ tabId, solo: true, viewport: 'portrait' });
+      expect(started.solo).toMatchObject({ pausedViewport: 'landscape' });
+      expect(methods(landscape)).toContain('Debugger.pause');
+      expect(methods(portrait)).toContain('Tracing.start');
+      await mgr.stopPerfTrace({ tabId });
+      const single = mgr.createTab({ url: 'https://single.example/', mode: 'single' }).activeTabId!;
+      (mgr.getViewportWebContents(single, 'landscape') as unknown as FakeWebContents).emit('did-finish-load');
+      await expect(mgr.startPerfTrace({ tabId: single, viewport: 'portrait' })).rejects.toThrow(/no portrait viewport/);
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+
+  test('restarting a solo trace tears the old one down before the new tracing and pause begin', async () => {
+    const { mgr, tabId, landscape, portrait } = dualTab();
+    try {
+      await mgr.startPerfTrace({ tabId, solo: true });
+      await mgr.startPerfTrace({ tabId, solo: true });
+      const lMethods = methods(landscape).filter((m) => m.startsWith('Tracing.'));
+      expect(lMethods).toEqual(['Tracing.start', 'Tracing.end', 'Tracing.start']);
+      const pMethods = methods(portrait).filter((m) => m.startsWith('Debugger.'));
+      expect(pMethods).toEqual([
+        'Debugger.enable',
+        'Debugger.pause',
+        'Debugger.resume',
+        'Debugger.disable',
+        'Debugger.enable',
+        'Debugger.pause',
+      ]);
+      expect(mgr.findByWebContentsId(landscape.id)?.mirrorEnabled).toBe(false);
+      const stopped = (await mgr.stopPerfTrace({ tabId })) as {
+        solo: unknown;
+        viewports: Record<string, { presented: { presentedFrames: number } | null; presentedReason?: string }>;
+      };
+      expect(stopped.viewports.landscape?.presentedReason).toBeUndefined();
+      expect(stopped.viewports.landscape?.presented?.presentedFrames).toBe(76);
+      expect(stopped.solo).toMatchObject({ restored: true });
+      expect(mgr.findByWebContentsId(landscape.id)?.mirrorEnabled).toBe(true);
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('eval and wait_for fail fast on the solo-paused pane instead of hanging until restore', async () => {
+    const { mgr, tabId } = dualTab();
+    try {
+      await mgr.startPerfTrace({ tabId, solo: true });
+      await expect(mgr.evalJs({ tabId, viewport: 'portrait', expression: '1' })).rejects.toThrow(
+        /paused by a solo performance trace/,
+      );
+      await expect(
+        mgr.waitFor({ tabId, viewport: 'portrait', selector: 'body', timeoutMs: 5000 }),
+      ).rejects.toThrow(/paused by a solo performance trace/);
+      expect((await mgr.evalJs({ tabId, viewport: 'landscape', expression: '1' })).value).toBe('ok');
+      await mgr.stopPerfTrace({ tabId });
+      expect((await mgr.evalJs({ tabId, viewport: 'portrait', expression: '1' })).value).toBe('ok');
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('telemetry and WebGL polling skip the solo-paused pane', async () => {
+    const { mgr, tabId, portrait, landscape } = dualTab();
+    const internals = mgr as unknown as {
+      telemetry: { sampleOnce(): Promise<unknown> };
+      webGlInspector: { getViewportSummary(wc: { id: number }): Promise<unknown> };
+    };
+    const webglPolled: number[] = [];
+    internals.webGlInspector.getViewportSummary = async (wc) => {
+      webglPolled.push(wc.id);
+      return null;
+    };
+    try {
+      await mgr.startPerfTrace({ tabId, solo: true });
+      const portraitCommandsBefore = methods(portrait).length;
+      webglPolled.length = 0;
+      await internals.telemetry.sampleOnce();
+      expect(webglPolled).toEqual([landscape.id]);
+      expect(methods(portrait).slice(portraitCommandsBefore)).toEqual([]);
+      await mgr.stopPerfTrace({ tabId });
+      webglPolled.length = 0;
+      await internals.telemetry.sampleOnce();
+      expect(webglPolled).toContain(portrait.id);
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('dispose restores the solo-paused pane and disarms the trace timer', async () => {
+    const { mgr, tabId, portrait, landscape } = dualTab({ offscreenViewports: true });
+    await mgr.startPerfTrace({ tabId, solo: true, maxDurationMs: 100 });
+    expect(portrait.isPainting()).toBe(false);
+    mgr.dispose();
+    expect(portrait.isPainting()).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(methods(landscape).filter((m) => m === 'Tracing.end')).toHaveLength(1);
+    const commandsAfterDispose = methods(landscape).length;
+    await new Promise((r) => setTimeout(r, 200));
+    expect(methods(landscape).slice(commandsAfterDispose)).toEqual([]);
+  });
+});
+
+describe('screenshot paint holds in hidden windows', () => {
+  test('a capture on a background pane that is selected mid-capture leaves the now-active pane painting at full rate', () => {
+    const win = new FakeBrowserWindow();
+    const mgr = new TabManager(win as never, '/app/mirror-preload.js', () => false, undefined, {
+      offscreenViewports: true,
+    });
+    try {
+      const first = mgr.createTab({ url: 'https://a.example', mode: 'dual' });
+      const firstTabId = first.activeTabId!;
+      const firstLandscape = mgr.getViewportWebContents(undefined, 'landscape') as unknown as FakeWebContents;
+      mgr.createTab({ url: 'https://b.example', mode: 'dual' });
+      expect(firstLandscape.isPainting()).toBe(false);
+
+      const hold = (mgr as unknown as { capturePaintHold(wc: unknown): { acquire(): { wasPaused: boolean }; release(): void } }).capturePaintHold(firstLandscape);
+      expect(hold.acquire().wasPaused).toBe(true);
+      expect(firstLandscape.isPainting()).toBe(true);
+      expect(firstLandscape.frameRate).toBe(60);
+
+      mgr.selectTab(firstTabId);
+      hold.release();
+      expect(firstLandscape.isPainting()).toBe(true);
+      expect(firstLandscape.frameRate).toBe(60);
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test('overlapping captures keep a background pane painting until the last one releases', () => {
+    const win = new FakeBrowserWindow();
+    const mgr = new TabManager(win as never, '/app/mirror-preload.js', () => false, undefined, {
+      offscreenViewports: true,
+    });
+    try {
+      mgr.createTab({ url: 'https://a.example', mode: 'dual' });
+      const firstLandscape = mgr.getViewportWebContents(undefined, 'landscape') as unknown as FakeWebContents;
+      mgr.createTab({ url: 'https://b.example', mode: 'dual' });
+      const holdFor = (mgr as unknown as { capturePaintHold(wc: unknown): { acquire(): { wasPaused: boolean }; release(): void } }).capturePaintHold.bind(mgr);
+      const a = holdFor(firstLandscape);
+      const b = holdFor(firstLandscape);
+      a.acquire();
+      expect(b.acquire().wasPaused).toBe(false);
+      a.release();
+      expect(firstLandscape.isPainting()).toBe(true);
+      b.release();
+      expect(firstLandscape.isPainting()).toBe(false);
+      expect(firstLandscape.frameRate).toBe(1);
+    } finally {
+      mgr.dispose();
+    }
   });
 });

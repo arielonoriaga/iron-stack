@@ -3141,9 +3141,9 @@ export const tests: E2ETestCase[] = [
     id: 'T1-F12-02',
     tier: 1,
     features: ['F12'],
-    title: 'dispatchGlobalShortcut routes Ctrl+R, F5, Ctrl+Shift+R, Cmd+R, Cmd+Shift+R to reload()',
+    title: 'dispatchGlobalShortcut routes Ctrl+R, F5, Cmd+R to reload()',
     description:
-      'Verifies real dispatchGlobalShortcut wiring in src/main/index.ts maps Ctrl/Cmd+R, Ctrl/Cmd+Shift+R, and F5 (without Alt) to mgr.reload().',
+      'Verifies real dispatchGlobalShortcut wiring in src/main/index.ts maps Ctrl/Cmd+R and F5 (without Alt) to mgr.reload(); shifted variants hard-reload via reloadTab first.',
     run: async () => {
       const indexSrc = readAppFile('src/main/index.ts');
       assert.ok(indexSrc.includes('const ctrl = input.control || input.meta;'));
@@ -3151,7 +3151,7 @@ export const tests: E2ETestCase[] = [
         indexSrc.includes("if ((ctrl && !input.alt && key === 'r') || (!input.alt && key === 'f5'))"),
       );
       assert.ok(indexSrc.includes('void mgr.reload();'));
-      // Note: !input.shift is NOT required on key === 'r', so Ctrl+Shift+R and Cmd+Shift+R also trigger reload().
+      assert.ok(indexSrc.includes('void mgr.reloadTab({ ignoreCache: true });'));
     },
   },
   {

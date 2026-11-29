@@ -124,6 +124,12 @@ iron-browser https://localhost:5173
 # Silent offscreen verification (never steals window focus)
 iron-browser --smoke
 
+# Pure headless (no DISPLAY/WAYLAND_DISPLAY) on the real GPU instead of SwiftShader (ANGLE over Vulkan)
+iron-browser --smoke --gpu        # or IRON_BROWSER_GPU=1
+
+# Measure real memory (PSS) and CPU per Chromium process type, e.g. three dual WebGL tabs
+cd app && FOOTPRINT_PAGES=webgl,webgl,webgl bun scripts/footprint.ts
+
 # Post-mortem health, recent RPC logs & Crashpad minidump check (works even when offline)
 iron-browser doctor
 ```

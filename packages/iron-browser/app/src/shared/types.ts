@@ -406,11 +406,23 @@ export interface FrameStats {
   recentFrameMs: number[];
 }
 
+export type MemorySource = 'pss' | 'workingSet';
+
+export type GpuRendererKind = 'hardware' | 'software' | 'disabled' | 'unknown';
+
+export interface GpuStatusSummary {
+  renderer: GpuRendererKind;
+  glRenderer?: string;
+  vendor?: string;
+  featureStatus: Record<string, string>;
+}
+
 export interface ViewportMetrics {
   role: ViewportRole;
   pid: number | null;
   cpuPercent: number;
   memoryMb: number;
+  privateMb: number | null;
   jsHeapUsedMb: number;
   domNodes: number;
   layoutCount: number;
@@ -433,6 +445,9 @@ export interface TelemetrySnapshot {
   };
   gpuMemoryMb: number;
   totalMemoryMb: number;
+  totalPrivateMb: number | null;
+  memorySource: MemorySource;
+  gpu: GpuStatusSummary;
   portrait: ViewportMetrics | null;
   landscape: ViewportMetrics | null;
   consoleErrorCount: number;

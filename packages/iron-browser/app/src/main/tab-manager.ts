@@ -9,7 +9,12 @@ import {
   type Session,
   type WebContents,
 } from 'electron';
-import { captureViewport, clipUsesDevtools, viewportWebPreferences } from './offscreen-capture';
+import {
+  captureViewport,
+  clipUsesDevtools,
+  viewportWebPreferences,
+  type CapturePaintHold,
+} from './offscreen-capture';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { StructuredLogger } from './diagnostics';
@@ -85,8 +90,8 @@ import {
   MAX_TRACE_FRAMES,
   segmentFramesAroundMarks,
   summarizeFrameWindow,
-  type ViewportTraceReport,
 } from '../shared/perf-trace';
+import type { PresentedFrameOutcome } from '../shared/presented-frames';
 import {
   capPersistedTabs,
   formatHistorySubtitle,
@@ -102,11 +107,12 @@ import {
   type PersistedWindowBounds,
 } from '../shared/session-store';
 import { CpuProfilerManager } from './cpu-profiler';
+import { CdpFrameTraceSession } from './cdp-frame-trace';
 import { DebuggerCoordinator } from './debugger-coordinator';
 import { HeapProfilerManager, type HeapAction } from './heap-profiler';
 import { MirrorRelay, type MirrorViewportLookup } from './mirror-relay';
 import { RequestDedupMiddleware, type DedupViewportContext } from './request-dedup';
-import { TelemetryService } from './telemetry';
+import { isWindowAttended, TelemetryService } from './telemetry';
 import {
   cleanupEmptyReservedDownload,
   reserveSafeDownloadPath,
@@ -205,7 +211,17 @@ export interface ViewportRendererHealth {
   emulationActive: boolean;
 }
 
+function closeWebContentsIfOpen(wc: WebContents): void {
+  try {
+    if (!wc.isDestroyed()) wc.close({ waitForBeforeUnload: false });
+  } catch {
+    return;
+  }
+}
+
 const NAV_MIRROR_SUPPRESS_MS = 3500;
+const OFFSCREEN_ACTIVE_FPS = 60;
+const OFFSCREEN_PAUSED_FPS = 1;
 const MAX_CLOSED_TABS = 10;
 const DEFAULT_AUTO_SLEEP_AFTER_MS = 10 * 60 * 1000;
 const DEFAULT_AUTO_SLEEP_CHECK_MS = 60 * 1000;
@@ -244,6 +260,27 @@ export function getDefaultWelcomeUrl(): string {
 
 export { reserveSafeDownloadPath };
 
+type SoloPauseMethod = 'paint-override' | 'debugger-pause';
+
+interface SoloPanePause {
+  pausedRole: ViewportRole | null;
+  methods: SoloPauseMethod[];
+  active: boolean;
+  restore: () => Promise<void>;
+}
+
+interface ActivePerfTrace {
+  traceId: string;
+  startedAtMs: number;
+  roles: ViewportRole[];
+  measuredRole: ViewportRole;
+  soloRequested: boolean;
+  solo: SoloPanePause | null;
+  presented: CdpFrameTraceSession | null;
+  finished: Promise<PresentedFrameOutcome> | null;
+  autoFinishTimer: ReturnType<typeof setTimeout>;
+}
+
 export class TabManager implements MirrorViewportLookup {
   private readonly tabs: ManagedTab[] = [];
   private activeTabId: string | null = null;
@@ -266,6 +303,7 @@ export class TabManager implements MirrorViewportLookup {
   private disposed = false;
   private findOpen = false;
   private lastFindReqId = 0;
+  private lastFindText = '';
   private nextDownloadSeq = 1;
   private readonly mirrorMissByTab = new Map<string, MirrorMissInfo>();
   private readonly pendingEmulations = new Map<number, Promise<void>>();
@@ -298,10 +336,8 @@ export class TabManager implements MirrorViewportLookup {
       capturedPixels: { width: number; height: number } | null;
     }
   >();
-  private readonly activeTracesByTab = new Map<
-    string,
-    { traceId: string; startedAtMs: number; roles: ViewportRole[] }
-  >();
+  private readonly activeTracesByTab = new Map<string, ActivePerfTrace>();
+  private readonly soloPausedWcIds = new Set<number>();
   private readonly downloadHookedSessions = new Map<
     Session,
     (event: Electron.Event, item: Electron.DownloadItem, webContents: WebContents) => void
@@ -311,6 +347,9 @@ export class TabManager implements MirrorViewportLookup {
   private readonly autoSleepCheckMs: number;
   private readonly inspectTimeoutMs: number;
   private readonly offscreenViewports: boolean;
+  private readonly paintOverrides = new Map<number, boolean>();
+  private readonly paintVisibility = new Map<number, boolean>();
+  private readonly capturePaintHolds = new Map<number, number>();
   private readonly logger: StructuredLogger | null;
   private readonly rendererHealthByWcId = new Map<
     number,
@@ -402,11 +441,14 @@ export class TabManager implements MirrorViewportLookup {
           portraitWc:
             active.mode === 'dual' &&
             active.portraitView &&
-            !active.portraitView.webContents.isDestroyed()
+            !active.portraitView.webContents.isDestroyed() &&
+            !this.soloPausedWcIds.has(active.portraitView.webContents.id)
               ? active.portraitView.webContents
               : null,
           landscapeWc:
-            active.landscapeView && !active.landscapeView.webContents.isDestroyed()
+            active.landscapeView &&
+            !active.landscapeView.webContents.isDestroyed() &&
+            !this.soloPausedWcIds.has(active.landscapeView.webContents.id)
               ? active.landscapeView.webContents
               : null,
           emulation: this.slowDeviceEmulation.getTabSummary(active.id),
@@ -435,12 +477,17 @@ export class TabManager implements MirrorViewportLookup {
           });
         },
         pollWebGl: (wc) => this.webGlInspector.getViewportSummary(wc),
+        isTraceActive: () => this.activeTracesByTab.size > 0,
       },
     );
 
     this.win.on('resize', () => this.applyLayout());
+    const syncTelemetryAttention = () =>
+      this.telemetry.setThrottled(!isWindowAttended(this.win));
+    syncTelemetryAttention();
     this.win.on('blur', () => this.telemetry.setThrottled(true));
-    this.win.on('focus', () => this.telemetry.setThrottled(false));
+    this.win.on('focus', syncTelemetryAttention);
+    this.win.on('show', syncTelemetryAttention);
     this.win.on('hide', () => this.telemetry.setPaused(true));
     this.win.on('minimize', () => this.telemetry.setPaused(true));
     this.win.on('show', () => this.telemetry.setPaused(false));
@@ -2059,6 +2106,10 @@ export class TabManager implements MirrorViewportLookup {
     return true;
   }
 
+  private isMirrorActive(tab: ManagedTab): boolean {
+    return tab.mode === 'dual' && tab.mirror && !tab.sleeping && !this.isSoloPaused(tab.id);
+  }
+
   findByWebContentsId(webContentsId: number): {
     tabId: string;
     role: ViewportRole;
@@ -2079,7 +2130,7 @@ export class TabManager implements MirrorViewportLookup {
         return {
           tabId: tab.id,
           role: 'landscape',
-          mirrorEnabled: tab.mode === 'dual' && tab.mirror && !tab.sleeping,
+          mirrorEnabled: this.isMirrorActive(tab),
           pairedWebContents: portraitWc,
           pairedScale: tab.portraitScale,
         };
@@ -2096,7 +2147,7 @@ export class TabManager implements MirrorViewportLookup {
         return {
           tabId: tab.id,
           role: 'portrait',
-          mirrorEnabled: tab.mode === 'dual' && tab.mirror && !tab.sleeping,
+          mirrorEnabled: this.isMirrorActive(tab),
           pairedWebContents: landscapeWc,
           pairedScale: tab.landscapeScale,
         };
@@ -2656,7 +2707,7 @@ export class TabManager implements MirrorViewportLookup {
         this.requestDedup.clearTabSlots(tab.id);
         this.wsSseMux.clearTab(tab.id);
         this.tabEventBus.sessionStorageClearTab(tab.id);
-        this.activeTracesByTab.delete(tab.id);
+        void this.abortPerfTrace(tab.id);
         sleptIds.push(tab.id);
       }
     }
@@ -2824,7 +2875,7 @@ export class TabManager implements MirrorViewportLookup {
     this.heapProfiler.clearTab(tab.id);
     this.requestDedup.clearTab(tab.id);
     this.wsSseMux.clearTab(tab.id);
-    this.activeTracesByTab.delete(tab.id);
+    void this.abortPerfTrace(tab.id);
     this.clearTabMirrorMiss(tab.id);
     this.mirrorRelay.clearTab(tab.id);
     this.telemetry.clearTabEntries(tab.id);
@@ -2957,7 +3008,7 @@ export class TabManager implements MirrorViewportLookup {
       this.requestDedup.clearTabSlots(tab.id);
       this.wsSseMux.clearTab(tab.id);
       this.tabEventBus.sessionStorageClearTab(tab.id);
-      this.activeTracesByTab.delete(tab.id);
+      void this.abortPerfTrace(tab.id);
       if (tab.id === this.activeTabId) {
         const awakeOther = this.tabs.find((t) => t.id !== tab.id && !t.sleeping);
         if (awakeOther) {
@@ -3303,6 +3354,15 @@ export class TabManager implements MirrorViewportLookup {
       if (this.pendingReloads.get(tab.id) === run) {
         this.pendingReloads.delete(tab.id);
       }
+    }
+  }
+
+  stopLoading(): void {
+    const tab = this.getActiveTab();
+    if (!tab || tab.sleeping) return;
+    for (const view of [tab.landscapeView, tab.portraitView]) {
+      const wc = view?.webContents;
+      if (wc && !wc.isDestroyed() && typeof wc.stop === 'function') wc.stop();
     }
   }
 
@@ -3701,6 +3761,9 @@ export class TabManager implements MirrorViewportLookup {
     this.wcLoadStates.delete(wc.id);
     this.pendingEmulations.delete(wc.id);
     this.observedViewports.delete(wc.id);
+    this.paintOverrides.delete(wc.id);
+    this.paintVisibility.delete(wc.id);
+    this.capturePaintHolds.delete(wc.id);
     this.muxOrDedupTouchedWcIds.delete(wc.id);
     if (this.attachedDevToolsWcId === wc.id) {
       this.destroyDevToolsView();
@@ -3712,18 +3775,66 @@ export class TabManager implements MirrorViewportLookup {
     this.wsSseMux.disposeWebContents(wc.id);
     this.requestDedup.disposeWebContents(wc.id);
     this.debuggerCoordinator.detach(wc);
+    this.detachViewIfStillAttached(view);
+    closeWebContentsIfOpen(wc);
+  }
+
+  private detachViewIfStillAttached(view: WebContentsView): void {
     try {
       this.win.contentView.removeChildView(view);
     } catch {
-      // Ignore if already removed.
+      return;
     }
-    try {
-      if (!wc.isDestroyed()) {
-        wc.close({ waitForBeforeUnload: false });
-      }
-    } catch {
-      // Ignore.
+  }
+
+  setPaintOverride(wcId: number, paint: boolean | null): void {
+    if (paint === null) {
+      this.paintOverrides.delete(wcId);
+    } else {
+      this.paintOverrides.set(wcId, paint);
     }
+    this.syncVisibilityAndLayout();
+  }
+
+  private applyOffscreenPainting(wc: WebContents, visible: boolean): void {
+    this.paintVisibility.set(wc.id, visible);
+    this.refreshOffscreenPainting(wc);
+  }
+
+  private refreshOffscreenPainting(wc: WebContents): void {
+    if (!this.offscreenViewports || typeof wc.isPainting !== 'function' || wc.isDestroyed()) return;
+    const heldForCapture = (this.capturePaintHolds.get(wc.id) ?? 0) > 0;
+    const visible = this.paintVisibility.get(wc.id) ?? true;
+    const shouldPaint = heldForCapture || (this.paintOverrides.get(wc.id) ?? visible);
+    const fps = shouldPaint ? OFFSCREEN_ACTIVE_FPS : OFFSCREEN_PAUSED_FPS;
+    if (wc.getFrameRate() !== fps) wc.setFrameRate(fps);
+    if (shouldPaint === wc.isPainting()) return;
+    if (shouldPaint) {
+      wc.startPainting();
+    } else {
+      wc.stopPainting();
+    }
+  }
+
+  private capturePaintHold(wc: WebContents): CapturePaintHold | undefined {
+    if (!this.offscreenViewports || typeof wc.isPainting !== 'function') return undefined;
+    return {
+      acquire: () => {
+        const wasPaused = !wc.isPainting();
+        this.capturePaintHolds.set(wc.id, (this.capturePaintHolds.get(wc.id) ?? 0) + 1);
+        this.refreshOffscreenPainting(wc);
+        return { wasPaused };
+      },
+      release: () => {
+        const remaining = (this.capturePaintHolds.get(wc.id) ?? 1) - 1;
+        if (remaining > 0) {
+          this.capturePaintHolds.set(wc.id, remaining);
+        } else {
+          this.capturePaintHolds.delete(wc.id);
+        }
+        this.refreshOffscreenPainting(wc);
+      },
+    };
   }
 
   private syncVisibilityAndLayout(): void {
@@ -3733,21 +3844,22 @@ export class TabManager implements MirrorViewportLookup {
       if (tab.landscapeView && !tab.landscapeView.webContents.isDestroyed()) {
         const lWc = tab.landscapeView.webContents;
         tab.landscapeView.setVisible(isActive);
+        this.applyOffscreenPainting(lWc, isActive);
         const lLoading = this.wcLoadStates.has(lWc.id) || lWc.isLoading();
         lWc.setBackgroundThrottling(!isActive && !lLoading);
-        // Enforce single audio owner: Portrait is muted by default in Dual Mode so sound never duplicates.
-        const landscapeMuted = !isActive || tab.audioSource !== 'landscape';
-        lWc.setAudioMuted(landscapeMuted);
+        const landscapeOwnsAudio = isActive && tab.audioSource === 'landscape';
+        lWc.setAudioMuted(!landscapeOwnsAudio);
       }
 
       if (tab.portraitView && !tab.portraitView.webContents.isDestroyed()) {
         const showPortrait = isActive && tab.mode === 'dual';
         const pWc = tab.portraitView.webContents;
         tab.portraitView.setVisible(showPortrait);
+        this.applyOffscreenPainting(pWc, showPortrait);
         const pLoading = this.wcLoadStates.has(pWc.id) || pWc.isLoading();
         pWc.setBackgroundThrottling(!showPortrait && !pLoading);
-        const portraitMuted = !showPortrait || tab.audioSource !== 'portrait';
-        pWc.setAudioMuted(portraitMuted);
+        const portraitOwnsAudio = showPortrait && tab.audioSource === 'portrait';
+        pWc.setAudioMuted(!portraitOwnsAudio);
       }
     }
     if (this.devtoolsView && !this.devtoolsView.webContents.isDestroyed()) {
@@ -3935,10 +4047,10 @@ export class TabManager implements MirrorViewportLookup {
   ): { css: { width: number; height: number } | null; dpr: number | null } {
     if (tab.sleeping) return { css: null, dpr: null };
     const view = role === 'portrait' ? tab.portraitView : tab.landscapeView;
-    if (!view || view.webContents.isDestroyed()) {
+    const wc = view?.webContents;
+    if (!wc || wc.isDestroyed()) {
       return { css: null, dpr: null };
     }
-    const wc = view.webContents;
     const obs = this.observedViewports.get(wc.id);
     if (obs) {
       return { css: { width: obs.width, height: obs.height }, dpr: obs.dpr };
@@ -4353,7 +4465,7 @@ export class TabManager implements MirrorViewportLookup {
               const capTimeoutMs = remMs(timeoutCapMs);
               try {
                 const capRes = await Promise.race([
-                  captureViewport(wc, rectArg, this.offscreenViewports).then((image) => ({
+                  captureViewport(wc, rectArg, this.offscreenViewports, this.capturePaintHold(wc)).then((image) => ({
                     timedOut: false as const,
                     image,
                   })),
@@ -4782,6 +4894,7 @@ export class TabManager implements MirrorViewportLookup {
     if (!wc || wc.isDestroyed()) {
       throw new Error(`viewport '${role}' is not active in tab '${tab.id}'`);
     }
+    this.assertNotSoloPaused(wc, role, tab.id);
 
     const maxBytes = Math.min(Math.max(params.maxBytes ?? 16384, 256), 262144);
     const rawValue: unknown = await wc.executeJavaScript(params.expression, true);
@@ -5743,14 +5856,90 @@ export class TabManager implements MirrorViewportLookup {
     return this.getShellState();
   }
 
+  private async pauseSoloPane(tab: ManagedTab, pausedRole: ViewportRole): Promise<SoloPanePause> {
+    const wc = this.getViewportWebContents(tab.id, pausedRole);
+    if (!wc) return { pausedRole: null, methods: [], active: false, restore: async () => {} };
+    const wcId = wc.id;
+    const methods: SoloPauseMethod[] = [];
+    this.soloPausedWcIds.add(wcId);
+    if (this.offscreenViewports) {
+      this.setPaintOverride(wcId, false);
+      methods.push('paint-override');
+    }
+    const debuggerPaused = await this.debuggerCoordinator
+      .sendCommand(wc, 'Debugger.enable')
+      .then(() => this.debuggerCoordinator.sendCommand(wc, 'Debugger.pause'))
+      .then(
+        () => true,
+        () => false,
+      );
+    if (debuggerPaused) methods.push('debugger-pause');
+    let restoring: Promise<void> | null = null;
+    const pause: SoloPanePause = {
+      pausedRole,
+      methods,
+      active: true,
+      restore: () => {
+        restoring ??= (async () => {
+          pause.active = false;
+          this.soloPausedWcIds.delete(wcId);
+          if (methods.includes('paint-override') && !this.disposed) this.setPaintOverride(wcId, null);
+          if (!methods.includes('debugger-pause') || wc.isDestroyed()) return;
+          await this.debuggerCoordinator.sendCommand(wc, 'Debugger.resume').catch(() => {});
+          await this.debuggerCoordinator.sendCommand(wc, 'Debugger.disable').catch(() => {});
+        })();
+        return restoring;
+      },
+    };
+    return pause;
+  }
+
+  private isSoloPaused(tabId: string): boolean {
+    return this.activeTracesByTab.get(tabId)?.solo?.active === true;
+  }
+
+  private finishPerfTraceInstruments(trace: ActivePerfTrace): Promise<PresentedFrameOutcome> {
+    trace.finished ??= (async () => {
+      clearTimeout(trace.autoFinishTimer);
+      try {
+        return trace.presented
+          ? await trace.presented.finish()
+          : { presented: null, reason: `${trace.measuredRole} viewport unavailable for CDP tracing` };
+      } finally {
+        await trace.solo?.restore();
+      }
+    })();
+    return trace.finished;
+  }
+
+  private assertNotSoloPaused(wc: WebContents, role: ViewportRole, tabId: string): void {
+    if (!this.soloPausedWcIds.has(wc.id)) return;
+    throw new Error(
+      `viewport '${role}' of tab '${tabId}' is paused by a solo performance trace; call browser_trace_stop first`,
+    );
+  }
+
+  private async abortPerfTrace(tabId: string): Promise<void> {
+    const trace = this.activeTracesByTab.get(tabId);
+    if (!trace) return;
+    this.activeTracesByTab.delete(tabId);
+    clearTimeout(trace.autoFinishTimer);
+    await Promise.all([trace.solo?.restore(), this.finishPerfTraceInstruments(trace)]);
+  }
+
   async startPerfTrace(params: {
     tabId?: string;
     maxDurationMs?: number;
     maxFrames?: number;
+    solo?: boolean;
+    viewport?: ViewportRole;
   } = {}): Promise<Record<string, unknown>> {
     const tab = params.tabId ? this.getTab(params.tabId) : this.getActiveTab();
     if (!tab) throw new Error('no active tab');
     if (tab.sleeping) throw new Error(`tab '${tab.id}' is sleeping`);
+    if (params.viewport === 'portrait' && tab.mode !== 'dual') {
+      throw new Error(`tab '${tab.id}' has no portrait viewport in ${tab.mode} mode`);
+    }
     const ready = await this.ensureTabMaterializedAndLoaded(tab);
     if (!ready) {
       throw new Error(`tab '${tab.id}' failed to finish loading`);
@@ -5762,26 +5951,56 @@ export class TabManager implements MirrorViewportLookup {
       MAX_TRACE_DURATION_MS,
     );
     const maxFrames = Math.min(Math.max(params.maxFrames ?? MAX_TRACE_FRAMES, 60), 3600);
-    const roles: ViewportRole[] = tab.mode === 'dual' ? ['portrait', 'landscape'] : ['landscape'];
+    const measuredRole: ViewportRole = params.viewport ?? 'landscape';
+    const soloRequested = params.solo === true;
+    const roles: ViewportRole[] =
+      tab.mode === 'dual' && !soloRequested && !params.viewport
+        ? ['portrait', 'landscape']
+        : [measuredRole];
     const startedViewports: Record<string, unknown> = {};
 
-    await Promise.all(
-      roles.map(async (role) => {
-        const wc =
-          role === 'portrait' ? tab.portraitView?.webContents : tab.landscapeView?.webContents;
-        if (!wc || wc.isDestroyed()) return;
-        const res = await this.mirrorRelay.queryDom(
-          wc,
-          'traceStart',
-          { traceId, maxDurationMs, maxFrames },
-          1500,
-        );
-        startedViewports[role] = res;
-      }),
-    );
+    await this.abortPerfTrace(tab.id);
+    const solo =
+      soloRequested && tab.mode === 'dual'
+        ? await this.pauseSoloPane(tab, measuredRole === 'portrait' ? 'landscape' : 'portrait')
+        : null;
+    let presented: CdpFrameTraceSession | null = null;
+    try {
+      await Promise.all(
+        roles.map(async (role) => {
+          const wc = this.getViewportWebContents(tab.id, role);
+          if (!wc) return;
+          startedViewports[role] = await this.mirrorRelay.queryDom(
+            wc,
+            'traceStart',
+            { traceId, maxDurationMs, maxFrames },
+            1500,
+          );
+        }),
+      );
+      const measuredWc = this.getViewportWebContents(tab.id, measuredRole);
+      presented = measuredWc
+        ? await CdpFrameTraceSession.start(this.debuggerCoordinator, measuredWc)
+        : null;
+    } catch (err) {
+      await solo?.restore();
+      throw err;
+    }
 
     const startedAtMs = Date.now();
-    this.activeTracesByTab.set(tab.id, { traceId, startedAtMs, roles });
+    const trace: ActivePerfTrace = {
+      traceId,
+      startedAtMs,
+      roles,
+      measuredRole,
+      soloRequested,
+      solo,
+      presented,
+      finished: null,
+      autoFinishTimer: setTimeout(() => void this.finishPerfTraceInstruments(trace), maxDurationMs),
+    };
+    this.activeTracesByTab.set(tab.id, trace);
+    this.telemetry.refreshPollRate();
     this.tabEventBus.publish({
       tabId: tab.id,
       viewport: 'both',
@@ -5798,6 +6017,10 @@ export class TabManager implements MirrorViewportLookup {
       startedAtMs,
       maxDurationMs,
       maxFrames,
+      measuredViewport: measuredRole,
+      ...(soloRequested
+        ? { solo: { pausedViewport: solo?.pausedRole ?? null, methods: solo?.methods ?? [] } }
+        : {}),
       emulation: this.slowDeviceEmulation.getTabSummary(tab.id),
       viewports: startedViewports,
     };
@@ -5815,15 +6038,13 @@ export class TabManager implements MirrorViewportLookup {
     this.activeTracesByTab.delete(tab.id);
 
     const roles: ViewportRole[] = activeMeta.roles;
-    const viewports: Partial<
-      Record<ViewportRole, ViewportTraceReport & { samplingMode?: string; error?: string }>
-    > = {};
+    const viewports: Partial<Record<ViewportRole, Record<string, unknown>>> = {};
 
-    await Promise.all(
-      roles.map(async (role) => {
-        const wc =
-          role === 'portrait' ? tab.portraitView?.webContents : tab.landscapeView?.webContents;
-        if (!wc || wc.isDestroyed()) return;
+    const [presentedOutcome] = await Promise.all([
+      this.finishPerfTraceInstruments(activeMeta),
+      ...roles.map(async (role) => {
+        const wc = this.getViewportWebContents(tab.id, role);
+        if (!wc) return;
         const raw = await this.mirrorRelay.queryDom(wc, 'traceStop', {}, 2000);
         const frames = Array.isArray(raw.frames) ? raw.frames : [];
         const marks = Array.isArray(raw.marks) ? raw.marks : [];
@@ -5836,7 +6057,7 @@ export class TabManager implements MirrorViewportLookup {
         viewports[role] = {
           visibilityState: raw.visibilityState ?? 'unknown',
           samplingMode: raw.samplingMode ?? 'raf',
-          summary: summarizeFrameWindow(frames, durationMs),
+          summary: { ...summarizeFrameWindow(frames, durationMs), source: 'raf' },
           marks,
           measures,
           markWindows: segmentFramesAroundMarks(frames, marks, measures, durationMs),
@@ -5844,10 +6065,26 @@ export class TabManager implements MirrorViewportLookup {
           ...(raw.ok === false && raw.error ? { error: raw.error } : {}),
         };
       }),
-    );
+    ]);
+    for (const role of roles) {
+      const report = viewports[role];
+      if (!report) continue;
+      if (role !== activeMeta.measuredRole) {
+        report.presented = null;
+        report.presentedReason = `CDP tracing is bound to the ${activeMeta.measuredRole} viewport renderer`;
+      } else if (presentedOutcome.presented) {
+        report.presented = presentedOutcome.presented;
+      } else {
+        report.presented = null;
+        report.presentedReason = presentedOutcome.reason;
+      }
+    }
 
     const snap = await this.telemetry.sampleOnce();
-    const gpu = buildGpuTelemetrySeparation(snap.gpuCpuPercent, snap.gpuMemoryMb, null);
+    const gpu = {
+      ...buildGpuTelemetrySeparation(snap.gpuCpuPercent, snap.gpuMemoryMb, null),
+      ...snap.gpu,
+    };
     const totalDurationMs = Math.max(0, Date.now() - activeMeta.startedAtMs);
     this.tabEventBus.publish({
       tabId: tab.id,
@@ -5862,6 +6099,16 @@ export class TabManager implements MirrorViewportLookup {
       traceId: activeMeta.traceId,
       tabId: tab.id,
       durationMs: totalDurationMs,
+      measuredViewport: activeMeta.measuredRole,
+      ...(activeMeta.soloRequested
+        ? {
+            solo: {
+              pausedViewport: activeMeta.solo?.pausedRole ?? null,
+              methods: activeMeta.solo?.methods ?? [],
+              restored: activeMeta.solo?.active !== true,
+            },
+          }
+        : {}),
       emulation: this.slowDeviceEmulation.getTabSummary(tab.id),
       gpu,
       viewports,
@@ -5897,6 +6144,7 @@ export class TabManager implements MirrorViewportLookup {
   ): void {
     const tab = this.getActiveTab();
     if (!tab || tab.sleeping) return;
+    this.lastFindText = text;
     if (!text) {
       this.stopFindInPage('clearSelection');
       if (!this.disposed && !this.win.isDestroyed()) {
@@ -5923,12 +6171,17 @@ export class TabManager implements MirrorViewportLookup {
           : null;
     if (!wc || typeof wc.findInPage !== 'function') return;
 
-    // Electron FindInPageOptions.findNext: true for initial/new search, false for Next/Prev follow-ups.
+    const isNewSearch = opts?.findNext ?? true;
     this.lastFindReqId = wc.findInPage(text, {
       forward: opts?.forward ?? true,
-      findNext: opts?.findNext ?? true,
+      findNext: isNewSearch,
       matchCase: opts?.matchCase ?? false,
     });
+  }
+
+  findNextMatch(forward: boolean): void {
+    if (!this.lastFindText) return;
+    this.findInPage(this.lastFindText, { forward, findNext: false });
   }
 
   stopFindInPage(
@@ -6069,6 +6322,7 @@ export class TabManager implements MirrorViewportLookup {
       if (!wc || wc.isDestroyed()) {
         throw new Error(`viewport '${role}' is not active in tab '${tab.id}'`);
       }
+      this.assertNotSoloPaused(wc, role, tab.id);
 
       let allPassed = true;
       if (hasUrlIncludes && !wc.getURL().includes(params.urlIncludes!)) {
@@ -6572,6 +6826,7 @@ export class TabManager implements MirrorViewportLookup {
 
   dispose(): void {
     if (this.disposed) return;
+    for (const tabId of [...this.activeTracesByTab.keys()]) void this.abortPerfTrace(tabId);
     this.disposed = true;
     for (const entry of Array.from(this.wcLoadStates.values())) {
       entry.settle(false);
