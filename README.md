@@ -378,6 +378,15 @@ iron evolve cost                 # last 30 days
 iron evolve cost --since-days 7 --project my-repo --json
 ```
 
+The report ends with a daily trend in your local time: sparklines for the median session's cost per message and for startup load, the change versus the window's peak, and a 7-day estimate from a log-linear fit with an 80% band (days with fewer than 10 messages are ignored and the slope is capped at ±10%/day, so one odd day cannot swing it):
+
+```text
+━━ daily trend 11-13 → 11-28 ━━
+  cost per message  ▂▂▃▂▁▁▁▂▁▁▃█▄▄  220.2k now (median session) · ▼ -47% vs peak
+  startup load      ▂▃▃▃▂▂▃▂▁▁▃█▄▂  35.3k now · ▼ -45% vs peak 64.6k
+  next 7 days (est) ▲ +5.6%/day · ~194.1k per message (80%: 107.8k–349.6k) · ~229.2M tokens/week
+```
+
 It is the measurement base of `iron evolve` (see `docs/design/iron-evolve.md`): cleanups and rule changes are judged by how they move these numbers without lowering quality.
 
 
