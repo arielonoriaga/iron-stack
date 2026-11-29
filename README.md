@@ -404,6 +404,10 @@ It is the measurement base of `iron evolve` (see `docs/design/iron-evolve.md`): 
 ### Reporting problems upstream (`iron evolve upstream`)
 
 `iron evolve upstream scan` looks for problems worth fixing in iron-stack itself: iron CLI errors and panics, failing or timed-out iron hooks, call shapes the system graph cannot resolve in two or more of your repos, rules your trials promoted, and shipped skills you hid as unused. Each becomes a local report with the text normalized and scrubbed (no paths, repo names, user, host, emails, IPs or remotes) and a fingerprint. Nothing leaves your machine until you opt in with `iron evolve upstream enable`, read the exact text with `show <fp>`, and run `send <fp> --confirm <fp>` (at most one a day). If an issue with that fingerprint already exists it gets a +1 instead of a duplicate; without an authenticated `gh` you get a prefilled link instead.
+### Sponsor
+
+Iron Stack is MIT and runs entirely on your machine. If it saves you tokens (or your sanity), you can feed the forge on **[GitHub Sponsors](https://github.com/sponsors/arielonoriaga)**: from a $3 Spark to a Patron of the Forge who gets a rule trial named after them.
+
 ### Roadmap
 
 What comes next, and the metric each step should move, lives in [ROADMAP.md](ROADMAP.md).
