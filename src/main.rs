@@ -505,6 +505,19 @@ fn run_trial(db: &std::path::Path, command: TrialCommand, dir: Option<PathBuf>, 
     })
 }
 
+fn local_utc_offset_secs() -> i64 {
+    let Ok(out) = std::process::Command::new("date").arg("+%z").output() else { return 0 };
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let (sign, digits) = match text.split_at_checked(1) {
+        Some(("-", rest)) => (-1, rest),
+        Some(("+", rest)) => (1, rest),
+        _ => return 0,
+    };
+    let hours: i64 = digits.get(..2).and_then(|h| h.parse().ok()).unwrap_or(0);
+    let minutes: i64 = digits.get(2..4).and_then(|m| m.parse().ok()).unwrap_or(0);
+    sign * (hours * 3600 + minutes * 60)
+}
+
 fn run_cost(
     db: &std::path::Path,
     claude_root: Option<PathBuf>,
@@ -520,6 +533,7 @@ fn run_cost(
         since_days,
         project: project.as_deref(),
         weights: evolve::cost::CostWeights::default(),
+        utc_offset_secs: local_utc_offset_secs(),
     };
     let report = evolve::cost::report(&query, db)?;
     Ok(if json { output::encode(&report)? } else { evolve::cost::render_text(&report, max_bytes) })

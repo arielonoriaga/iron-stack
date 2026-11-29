@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::aliases::{read_private_file, sibling_path, write_private_file_atomic};
+use crate::evolve::forecast;
 use crate::output;
 
 const CACHE_FILE: &str = "evolve-cost-cache.json";
@@ -117,6 +118,7 @@ pub struct CostQuery<'a> {
     pub since_days: u64,
     pub project: Option<&'a str>,
     pub weights: CostWeights,
+    pub utc_offset_secs: i64,
 }
 
 fn read_usage(value: &Value) -> Option<(u64, u64, u64, u64)> {
@@ -442,7 +444,7 @@ pub fn display_project(slug: &str) -> &str {
 }
 
 fn kilo(v: f64) -> String {
-    if v >= 1_000_000.0 {
+    if v >= 999_950.0 {
         format!("{:.1}M", v / 1_000_000.0)
     } else {
         format!("{:.1}k", v / 1_000.0)
@@ -505,6 +507,49 @@ pub fn collect(query: &CostQuery<'_>, cache_dir_db: &Path) -> Result<CollectedSt
     Ok(CollectedStats { transcripts: stats, files: files.len(), scanned })
 }
 
+fn epoch_secs(iso: &str) -> Option<i64> {
+    let date = iso.get(..10)?;
+    let mut parts = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    let time = iso.get(11..19)?;
+    let mut hms = time.split(':').map(|p| p.parse::<i64>().ok());
+    let (h, mi, s) = (hms.next()??, hms.next()??, hms.next()??);
+    Some(days_from_civil(y, m, d) * SECONDS_PER_DAY as i64 + h * 3600 + mi * 60 + s)
+}
+
+fn local_day(iso: &str, offset_secs: i64) -> Option<String> {
+    let local = epoch_secs(iso)? + offset_secs;
+    let (y, m, d) = civil_from_days(local.div_euclid(SECONDS_PER_DAY as i64));
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+fn daily_points(rows: &[SessionRow], offset_secs: i64) -> Vec<forecast::DayPoint> {
+    let mut days: BTreeMap<String, (usize, u64, f64, Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    for r in rows {
+        let Some(day) = r.started.as_deref().and_then(|s| local_day(s, offset_secs)) else { continue };
+        let entry = days.entry(day).or_default();
+        entry.0 += 1;
+        entry.1 += r.user_turns;
+        entry.2 += r.own_cost + r.subagent_cost;
+        if r.startup_load > 0 {
+            entry.3.push(r.startup_load as f64);
+        }
+        if r.user_turns > 0 {
+            entry.4.push((r.own_cost + r.subagent_cost) / r.user_turns as f64);
+        }
+    }
+    days.into_iter()
+        .map(|(day, (sessions, turns, cost, loads, per_turn))| forecast::DayPoint {
+            day,
+            sessions,
+            turns,
+            cost,
+            startup_median: percentile(&sorted(loads), 0.5),
+            per_turn_median: percentile(&sorted(per_turn), 0.5),
+        })
+        .collect()
+}
+
 fn summarize(rows: &[SessionRow], query: &CostQuery<'_>, files: usize, scanned: usize) -> Value {
     let startup = sorted(rows.iter().map(|r| r.startup_load as f64).collect());
     let per_turn = sorted(
@@ -513,6 +558,7 @@ fn summarize(rows: &[SessionRow], query: &CostQuery<'_>, files: usize, scanned: 
             .map(|r| (r.own_cost + r.subagent_cost) / r.user_turns as f64)
             .collect(),
     );
+    let daily = forecast::to_json(&daily_points(rows, query.utc_offset_secs));
     let listings = sorted(rows.iter().filter(|r| r.skill_listing_bytes > 0).map(|r| r.skill_listing_bytes as f64).collect());
     let total: f64 = rows.iter().map(|r| r.own_cost + r.subagent_cost).sum();
     let subagent: f64 = rows.iter().map(|r| r.subagent_cost).sum();
@@ -554,6 +600,8 @@ fn summarize(rows: &[SessionRow], query: &CostQuery<'_>, files: usize, scanned: 
         "subagent_share": if total > 0.0 { subagent / total } else { 0.0 },
         "weights": {"input": query.weights.input, "cache_write": query.weights.cache_write, "cache_read": query.weights.cache_read, "output": query.weights.output},
         "weekly_startup": trend,
+        "daily": daily["daily"],
+        "projection": daily["projection"],
         "top_projects": projects.iter().take(TOP_PROJECTS).map(|(p, (cost, n))| json!({"project": p, "sessions": n, "share": if total > 0.0 { cost / total } else { 0.0 }})).collect::<Vec<_>>(),
     })
 }
@@ -629,6 +677,7 @@ pub fn render_text(report: &Value, max_bytes: usize) -> String {
             .collect();
         lines.push(format!("top projects: {}", top.join(" · ")));
     }
+    lines.extend(forecast::render(report, kilo));
     let text = lines.join("\n") + "\n";
     output::prefix(&text, max_bytes).to_owned()
 }
@@ -636,6 +685,13 @@ pub fn render_text(report: &Value, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessions_land_on_their_local_day() {
+        assert_eq!(local_day("2026-11-29T01:30:00.000Z", -3 * 3600).as_deref(), Some("2026-11-28"));
+        assert_eq!(local_day("2026-11-29T01:30:00Z", 0).as_deref(), Some("2026-11-29"));
+        assert_eq!(local_day("bad", 0), None);
+    }
 
     #[test]
     fn only_real_correction_calls_count() {
@@ -693,7 +749,7 @@ mod tests {
             assistant("a", 0, 10_000, 0, 1_000),
         ]);
         write_transcript(&project.join("s1/subagents/agent-1.jsonl"), &[assistant("b", 0, 2_000, 0, 0)]);
-        let query = CostQuery { claude_root: root.path(), since_days: 3650, project: None, weights: CostWeights::default() };
+        let query = CostQuery { claude_root: root.path(), since_days: 3650, project: None, weights: CostWeights::default(), utc_offset_secs: 0 };
         let first = report(&query, &db).unwrap();
         assert_eq!(first["sessions"], 1);
         assert_eq!(first["transcripts"], 2);

@@ -278,7 +278,7 @@ pub fn detect(inventory_query: &CleanQuery<'_>, stats: &[TranscriptStats]) -> (u
 }
 
 pub fn clean(db: &Path, query: &CleanQuery<'_>) -> Result<Value> {
-    let cost_query = CostQuery { claude_root: query.claude_root, since_days: query.window_days, project: None, weights: CostWeights::default() };
+    let cost_query = CostQuery { claude_root: query.claude_root, since_days: query.window_days, project: None, weights: CostWeights::default(), utc_offset_secs: 0 };
     let collected = cost::collect(&cost_query, db)?;
     let (sessions, found) = detect(query, &collected.transcripts);
     let mut proposals = load_proposals(db)?;
@@ -317,7 +317,7 @@ pub fn clean(db: &Path, query: &CleanQuery<'_>) -> Result<Value> {
 }
 
 fn startup_median_since(db: &Path, claude_root: &Path, since: Option<&str>, until: Option<&str>) -> Result<Option<f64>> {
-    let query = CostQuery { claude_root, since_days: 3650, project: None, weights: CostWeights::default() };
+    let query = CostQuery { claude_root, since_days: 3650, project: None, weights: CostWeights::default(), utc_offset_secs: 0 };
     let collected = cost::collect(&query, db)?;
     let mut loads: Vec<f64> = collected
         .transcripts

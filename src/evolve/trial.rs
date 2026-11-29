@@ -296,7 +296,7 @@ pub fn collect_facts(dir: &Path, host: &str, claude_root: &Path, db: &Path) -> R
     let oldest = exposures.iter().map(|e| e.ts).min().unwrap_or_else(now_secs);
     let since_days = now_secs().saturating_sub(oldest) / SECONDS_PER_DAY + 2;
     let weights = CostWeights::default();
-    let query = CostQuery { claude_root, since_days, project: None, weights };
+    let query = CostQuery { claude_root, since_days, project: None, weights, utc_offset_secs: 0 };
     let collected = cost::collect(&query, db)?;
     let mut by_session: HashMap<&str, SessionFact> = HashMap::new();
     let template = |s: &str| SessionFact {
