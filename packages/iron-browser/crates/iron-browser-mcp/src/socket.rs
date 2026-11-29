@@ -294,7 +294,7 @@ impl SocketClient {
             .set_read_timeout(Some(read_rem))
             .context("set socket read timeout")?;
 
-        let resp: CtlRpcResponse = read_frame_sync(&mut stream)?;
+        let resp: CtlRpcResponse = read_frame_sync(&mut stream).map_err(|err| describe_read_error(err, method))?;
         if resp.id != json!(req_id) {
             bail!(
                 "IronBrowser RPC response id mismatch: expected {}, got {}",
@@ -324,5 +324,36 @@ impl SocketClient {
             Ok(val) => val,
             Err(err) => collect_offline_health(&self.socket_path, &format!("{err:#}"), safe_lines),
         }
+    }
+}
+
+fn is_timeout(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+    })
+}
+
+fn describe_read_error(err: anyhow::Error, method: &str) -> anyhow::Error {
+    if is_timeout(&err) {
+        return anyhow::anyhow!(
+            "IronBrowser did not answer {method} before the timeout; its main thread may be stalled (see browser_health watchdog.main_thread_stall)"
+        );
+    }
+    err
+}
+
+#[cfg(test)]
+mod read_error_tests {
+    use super::*;
+
+    #[test]
+    fn socket_timeouts_become_a_readable_stall_message() {
+        let raw = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::WouldBlock)).context("read 4-byte frame length");
+        let msg = describe_read_error(raw, "browser_eval").to_string();
+        assert!(msg.contains("did not answer browser_eval"), "{msg}");
+        let other = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)).context("read 4-byte frame length");
+        assert_eq!(describe_read_error(other, "browser_eval").to_string(), "read 4-byte frame length");
     }
 }
