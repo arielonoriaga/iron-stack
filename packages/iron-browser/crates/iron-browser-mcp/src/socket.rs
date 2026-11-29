@@ -1,10 +1,13 @@
 use std::{
     env,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::{ErrorKind, Read, Seek, SeekFrom},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -238,6 +241,30 @@ pub fn collect_offline_health(socket_path: &Path, socket_error: &str, lines: usi
 pub struct SocketClient {
     socket_path: PathBuf,
     next_id: AtomicU64,
+    idle_connection: Mutex<Option<UnixStream>>,
+}
+
+fn remaining(deadline: Instant, stage: &str) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .with_context(|| format!("IronBrowser RPC timed out before {stage}"))
+}
+
+fn peer_is_idle(stream: &UnixStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let idle =
+        matches!((&*stream).read(&mut [0u8; 1]), Err(err) if err.kind() == ErrorKind::WouldBlock);
+    idle && stream.set_nonblocking(false).is_ok()
+}
+
+fn write_request(mut stream: &UnixStream, req: &CtlRpcRequest, deadline: Instant) -> Result<()> {
+    stream
+        .set_write_timeout(Some(remaining(deadline, "write")?))
+        .context("set socket write timeout")?;
+    write_frame_sync(&mut stream, req)
 }
 
 impl SocketClient {
@@ -245,7 +272,55 @@ impl SocketClient {
         Self {
             socket_path,
             next_id: AtomicU64::new(1),
+            idle_connection: Mutex::new(None),
         }
+    }
+
+    fn connect(&self) -> Result<UnixStream> {
+        UnixStream::connect(&self.socket_path).with_context(|| {
+            format!(
+                "cannot connect to IronBrowser control socket at {} (is IronBrowser running?)",
+                self.socket_path.display()
+            )
+        })
+    }
+
+    fn send_request(
+        &self,
+        reusable: Option<UnixStream>,
+        req: &CtlRpcRequest,
+        deadline: Instant,
+    ) -> Result<UnixStream> {
+        if let Some(stream) = reusable.filter(peer_is_idle)
+            && write_request(&stream, req, deadline).is_ok()
+        {
+            return Ok(stream);
+        }
+        let stream = self.connect()?;
+        write_request(&stream, req, deadline)?;
+        Ok(stream)
+    }
+
+    fn exchange(
+        &self,
+        reusable: Option<UnixStream>,
+        req: &CtlRpcRequest,
+        deadline: Instant,
+    ) -> Result<(UnixStream, CtlRpcResponse)> {
+        let mut stream = self.send_request(reusable, req, deadline)?;
+        stream
+            .set_read_timeout(Some(remaining(deadline, "read")?))
+            .context("set socket read timeout")?;
+        let resp: CtlRpcResponse =
+            read_frame_sync(&mut stream).map_err(|err| describe_read_error(err, &req.method))?;
+        if resp.id != json!(req.id) {
+            bail!(
+                "IronBrowser RPC response id mismatch: expected {}, got {}",
+                req.id,
+                resp.id
+            );
+        }
+        Ok((stream, resp))
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -263,45 +338,18 @@ impl SocketClient {
         timeout: Duration,
     ) -> Result<Value> {
         let deadline = Instant::now() + timeout;
-        let mut stream = UnixStream::connect(&self.socket_path).with_context(|| {
-            format!(
-                "cannot connect to IronBrowser control socket at {} (is IronBrowser running?)",
-                self.socket_path.display()
-            )
-        })?;
-
-        let write_rem = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .context("IronBrowser RPC timed out before write")?;
-        stream
-            .set_write_timeout(Some(write_rem))
-            .context("set socket write timeout")?;
-
-        let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = CtlRpcRequest {
-            id: req_id,
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
             method: method.to_string(),
             params,
         };
-        write_frame_sync(&mut stream, &req)?;
-
-        let read_rem = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .context("IronBrowser RPC timed out before read")?;
-        stream
-            .set_read_timeout(Some(read_rem))
-            .context("set socket read timeout")?;
-
-        let resp: CtlRpcResponse = read_frame_sync(&mut stream).map_err(|err| describe_read_error(err, method))?;
-        if resp.id != json!(req_id) {
-            bail!(
-                "IronBrowser RPC response id mismatch: expected {}, got {}",
-                req_id,
-                resp.id
-            );
-        }
+        let mut idle = self
+            .idle_connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (stream, resp) = self.exchange(idle.take(), &req, deadline)?;
+        *idle = Some(stream);
+        drop(idle);
 
         if resp.ok {
             Ok(resp.result.unwrap_or(Value::Null))

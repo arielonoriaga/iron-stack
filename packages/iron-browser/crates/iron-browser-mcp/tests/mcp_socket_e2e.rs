@@ -1,6 +1,7 @@
 use std::{
     io::Cursor,
-    os::unix::net::UnixListener,
+    os::unix::net::{UnixListener, UnixStream},
+    sync::mpsc,
     thread,
     time::Duration,
 };
@@ -12,6 +13,33 @@ use iron_browser_mcp::{
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
+
+fn next_request(
+    listener: &UnixListener,
+    reusable: Option<UnixStream>,
+) -> (UnixStream, CtlRpcRequest) {
+    if let Some(mut stream) = reusable
+        && let Ok(req) = read_frame_sync(&mut stream)
+    {
+        return (stream, req);
+    }
+    let (mut stream, _) = listener.accept().expect("accept client");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let req = read_frame_sync(&mut stream).expect("read rpc request");
+    (stream, req)
+}
+
+fn reply_ok(stream: &mut UnixStream, req: &CtlRpcRequest, result: Value) {
+    let resp = CtlRpcResponse {
+        id: json!(req.id),
+        ok: true,
+        result: Some(result),
+        error: None,
+    };
+    write_frame_sync(stream, &resp).expect("write rpc response");
+}
 
 fn spawn_mock_browser_socket(
     expected_requests: usize,
@@ -25,12 +53,9 @@ fn spawn_mock_browser_socket(
 
     let handle = thread::spawn(move || {
         let mut received = Vec::new();
+        let mut connection = None;
         for _ in 0..expected_requests {
-            let (mut stream, _) = listener.accept().expect("accept client");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("read timeout");
-            let req: CtlRpcRequest = read_frame_sync(&mut stream).expect("read rpc request");
+            let (mut stream, req) = next_request(&listener, connection.take());
             let result = match req.method.as_str() {
                 "browser_tabs" => json!({
                     "activeTabId": "tab-1",
@@ -105,12 +130,11 @@ fn spawn_mock_browser_socket(
                     "entries": [{"id": "1:1", "viewport": "landscape", "method": "GET", "url": "https://api.example.com/x", "status": 500, "failed": true}]
                 }),
                 "browser_eval" => {
-                    // Return oversized multibyte + JSON-escaped payload to test hard UTF-8 byte ceiling.
-                    let repeated = "\"🚀\\n".repeat(300);
+                    let oversized_multibyte_escaped_payload = "\"🚀\\n".repeat(300);
                     json!({
                         "tabId": "tab-1",
                         "viewport": "portrait",
-                        "value": repeated,
+                        "value": oversized_multibyte_escaped_payload,
                         "requestedMaxBytes": req.params["max_bytes"]
                     })
                 }
@@ -325,17 +349,13 @@ fn spawn_mock_browser_socket(
                     };
                     write_frame_sync(&mut stream, &resp).expect("write error");
                     received.push(req);
+                    connection = Some(stream);
                     continue;
                 }
             };
-            let resp = CtlRpcResponse {
-                id: json!(req.id),
-                ok: true,
-                result: Some(result),
-                error: None,
-            };
-            write_frame_sync(&mut stream, &resp).expect("write rpc response");
+            reply_ok(&mut stream, &req, result);
             received.push(req);
+            connection = Some(stream);
         }
         received
     });
@@ -730,4 +750,125 @@ fn additional_properties_false_rejects_unknown_keys_without_forwarding_socket_rp
     }
 
     assert_eq!(responses[6]["result"]["isError"], false);
+}
+
+#[test]
+fn socket_client_sends_consecutive_calls_over_one_connection() {
+    let dir = tempdir().expect("tempdir");
+    let sock_path = dir.path().join("ctl.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept the only connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        for _ in 0..3 {
+            let req: CtlRpcRequest = read_frame_sync(&mut stream).expect("read rpc request");
+            reply_ok(&mut stream, &req, json!({"method": req.method}));
+        }
+    });
+
+    let client = SocketClient::new(sock_path);
+    for method in ["browser_tabs", "browser_metrics", "browser_eval"] {
+        let result = client
+            .call_with_timeout(method, json!({}), Duration::from_secs(2))
+            .expect("call answered on the shared connection");
+        assert_eq!(result["method"], method);
+    }
+    server.join().expect("server thread joined");
+}
+
+#[test]
+fn socket_client_reconnects_after_the_app_restarts_between_calls() {
+    let dir = tempdir().expect("tempdir");
+    let sock_path = dir.path().join("ctl.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let (restarted_tx, restarted_rx) = mpsc::channel();
+    let restart_path = sock_path.clone();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().expect("accept before restart");
+        let req: CtlRpcRequest = read_frame_sync(&mut first).expect("read first request");
+        reply_ok(&mut first, &req, json!({"instance": 1}));
+        drop(first);
+        drop(listener);
+        std::fs::remove_file(&restart_path).expect("remove stale socket");
+        let restarted = UnixListener::bind(&restart_path).expect("rebind after restart");
+        restarted_tx.send(()).expect("signal restart");
+        let (mut second, _) = restarted.accept().expect("accept after restart");
+        let req: CtlRpcRequest = read_frame_sync(&mut second).expect("read second request");
+        reply_ok(&mut second, &req, json!({"instance": 2}));
+    });
+
+    let client = SocketClient::new(sock_path);
+    assert_eq!(
+        client.call("browser_tabs", json!({})).expect("first call")["instance"],
+        1
+    );
+    restarted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server restarted");
+    assert_eq!(
+        client
+            .call("browser_tabs", json!({}))
+            .expect("call after restart")["instance"],
+        2
+    );
+    server.join().expect("server thread joined");
+}
+
+#[test]
+fn late_reply_to_a_timed_out_call_never_answers_the_next_call() {
+    let dir = tempdir().expect("tempdir");
+    let sock_path = dir.path().join("ctl.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let server = thread::spawn(move || {
+        let (mut stalled, _) = listener.accept().expect("accept stalled call");
+        let late: CtlRpcRequest = read_frame_sync(&mut stalled).expect("read stalled request");
+        let (mut fresh, _) = listener
+            .accept()
+            .expect("accept the call after the timeout");
+        let _ = write_frame_sync(
+            &mut stalled,
+            &CtlRpcResponse {
+                id: json!(late.id),
+                ok: true,
+                result: Some(json!({"answer": "late"})),
+                error: None,
+            },
+        );
+        let req: CtlRpcRequest = read_frame_sync(&mut fresh).expect("read next request");
+        reply_ok(&mut fresh, &req, json!({"answer": "fresh"}));
+    });
+
+    let client = SocketClient::new(sock_path);
+    let err = client
+        .call_with_timeout("browser_eval", json!({}), Duration::from_millis(200))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("did not answer browser_eval"),
+        "{err:#}"
+    );
+    let next = client
+        .call_with_timeout("browser_tabs", json!({}), Duration::from_secs(2))
+        .expect("next call gets its own answer");
+    assert_eq!(next["answer"], "fresh");
+    server.join().expect("server thread joined");
+}
+
+#[test]
+fn tools_list_response_stays_byte_identical_to_the_published_schema() {
+    let request = include_str!("fixtures/tools_list_request.jsonl");
+    let published = include_str!("fixtures/tools_list_response.json");
+    let client = SocketClient::new(std::path::PathBuf::from("/nonexistent/ctl.sock"));
+    let mut out = Vec::new();
+    serve_io(
+        &client,
+        iron_browser_mcp::mcp::DEFAULT_MAX_BYTES,
+        Cursor::new(request.as_bytes()),
+        &mut out,
+    )
+    .expect("serve_io");
+    let out = String::from_utf8(out).expect("utf8");
+    let tools_list = out.lines().nth(1).expect("tools/list response line");
+    assert_eq!(tools_list, published.trim_end_matches('\n'));
 }

@@ -138,6 +138,7 @@ export class StructuredLogger {
   private readonly maxBytes: number;
   private readonly maxRotated: number;
   private bytesSinceCheck = 0;
+  private pendingLines: Buffer[] = [];
 
   constructor(
     logDir: string,
@@ -203,33 +204,60 @@ export class StructuredLogger {
     }
   }
 
+  private encodeLine(level: LogLevel, event: string, fields?: Record<string, unknown>): Buffer {
+    const record = {
+      ts: new Date().toISOString(),
+      pid: process.pid,
+      level,
+      event,
+      ...sanitizeDiagnosticFields(fields),
+    };
+    return Buffer.from(`${JSON.stringify(record)}\n`, 'utf8');
+  }
+
+  infoBeforeBlockingWork(event: string, fields?: Record<string, unknown>): void {
+    try {
+      const line = this.encodeLine('info', event, fields);
+      this.appendSync(Buffer.concat([...this.pendingLines.splice(0), line]), false);
+    } catch {}
+  }
+
   log(level: LogLevel, event: string, fields?: Record<string, unknown>, syncFsync = false): void {
     try {
-      const record = {
-        ts: new Date().toISOString(),
-        pid: process.pid,
-        level,
-        event,
-        ...sanitizeDiagnosticFields(fields),
-      };
-      const line = `${JSON.stringify(record)}\n`;
-      const buf = Buffer.from(line, 'utf8');
-      ensureSafePrivateDir(this.logDir);
-      this.rotateIfNeeded(buf.length);
-      if (fs.existsSync(this.logPath) && fs.lstatSync(this.logPath).isSymbolicLink()) {
+      const line = this.encodeLine(level, event, fields);
+      if (syncFsync) {
+        this.appendSync(Buffer.concat([...this.pendingLines.splice(0), line]), true);
         return;
       }
-      const fd = fs.openSync(this.logPath, 'a', 0o600);
-      try {
-        fs.writeSync(fd, buf, 0, buf.length);
-        if (syncFsync) {
-          fs.fsyncSync(fd);
-        }
-      } finally {
-        fs.closeSync(fd);
+      this.pendingLines.push(line);
+      if (this.pendingLines.length === 1) {
+        setImmediate(() => this.flushSync());
       }
-    } catch {
-      // Diagnostic logging must never crash the caller.
+    } catch {}
+  }
+
+  flushSync(): void {
+    try {
+      if (this.pendingLines.length > 0) {
+        this.appendSync(Buffer.concat(this.pendingLines.splice(0)), false);
+      }
+    } catch {}
+  }
+
+  private appendSync(buf: Buffer, durable: boolean): void {
+    ensureSafePrivateDir(this.logDir);
+    this.rotateIfNeeded(buf.length);
+    if (fs.existsSync(this.logPath) && fs.lstatSync(this.logPath).isSymbolicLink()) {
+      return;
+    }
+    const fd = fs.openSync(this.logPath, 'a', 0o600);
+    try {
+      fs.writeSync(fd, buf, 0, buf.length);
+      if (durable) {
+        fs.fsyncSync(fd);
+      }
+    } finally {
+      fs.closeSync(fd);
     }
   }
 
@@ -250,6 +278,7 @@ export class StructuredLogger {
   }
 
   tailLines(limit = 50): string[] {
+    this.flushSync();
     return tailLogLines(this.logPath, limit);
   }
 }

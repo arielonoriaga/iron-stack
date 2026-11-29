@@ -733,14 +733,17 @@ pub struct Session {
     initialized: bool,
     ready: bool,
     hard_max_bytes: usize,
+    tools: Value,
 }
 
 impl Session {
     pub fn new(hard_max_bytes: usize) -> Self {
+        let hard_max_bytes = hard_max_bytes.clamp(MIN_MAX_BYTES, HARD_MAX_BYTES_CAP);
         Self {
             initialized: false,
             ready: false,
-            hard_max_bytes: hard_max_bytes.clamp(MIN_MAX_BYTES, HARD_MAX_BYTES_CAP),
+            hard_max_bytes,
+            tools: definitions(hard_max_bytes),
         }
     }
 
@@ -849,7 +852,8 @@ impl Session {
             return Err((-32602, "arguments must be an object".to_string()));
         }
 
-        if let Some(schema) = definitions(self.hard_max_bytes)
+        if let Some(schema) = self
+            .tools
             .get("tools")
             .and_then(Value::as_array)
             .and_then(|tools| {
@@ -867,12 +871,11 @@ impl Session {
             }));
         }
 
-        // Enforce hard UTF-8 byte cap for browser_eval and all text tool outputs.
         let requested_cap = arguments
             .get("max_bytes")
             .and_then(Value::as_u64)
             .map(|v| v as usize);
-        let effective_cap = requested_cap
+        let text_output_byte_cap = requested_cap
             .unwrap_or(self.hard_max_bytes)
             .clamp(MIN_MAX_BYTES, self.hard_max_bytes);
 
@@ -887,7 +890,7 @@ impl Session {
             {
                 return Err((-32602, "expression is required".to_string()));
             }
-            obj.insert("max_bytes".into(), json!(effective_cap));
+            obj.insert("max_bytes".into(), json!(text_output_byte_cap));
         }
 
         if name == "browser_health" {
@@ -898,13 +901,13 @@ impl Session {
                 .unwrap_or(50)
                 .clamp(1, 500);
             let health = client.query_health(lines);
-            return Ok(self.format_tool_result(name, health, effective_cap));
+            return Ok(self.format_tool_result(name, health, text_output_byte_cap));
         }
 
         let timeout = socket_timeout_for_tool(name, &arguments);
 
         match client.call_with_timeout(name, arguments, timeout) {
-            Ok(value) => Ok(self.format_tool_result(name, value, effective_cap)),
+            Ok(value) => Ok(self.format_tool_result(name, value, text_output_byte_cap)),
             Err(err) => {
                 let msg = format!("{err:#}");
                 let (bounded, _) = truncate_utf8(&msg, 1024);
@@ -994,7 +997,7 @@ impl Session {
                         "no pagination cursor is supported",
                     ));
                 }
-                definitions(self.hard_max_bytes)
+                self.tools.clone()
             }
             "tools/call" => match self.call_tool(client, &params) {
                 Ok(result) => result,

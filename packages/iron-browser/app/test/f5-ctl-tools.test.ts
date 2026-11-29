@@ -801,3 +801,32 @@ describe('F5 Telemetry Network Idle & ControlSocketServer 6 New Tools', () => {
     }
   });
 });
+
+describe('browser_health recent logs', () => {
+  test('include info lines logged earlier in the same event-loop turn', async () => {
+    const env = await loadF5VmEnv();
+    const { StructuredLogger } = await import('../src/main/diagnostics');
+    const os = await import('node:os');
+    const fs = await import('node:fs');
+    const pathMod = await import('node:path');
+    const dir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'iron-health-tail-'));
+    const logger = new StructuredLogger(pathMod.join(dir, 'logs'));
+    const win = new env.FakeBrowserWindow();
+    const mgr = new env.tabMod.TabManager(win as never, '/app/mirror-preload.js', () => false);
+    const ctl = new env.ctlMod.ControlSocketServer(mgr, pathMod.join(dir, 'ctl.sock'), {
+      logger: logger as never,
+      crashDumpsDir: pathMod.join(dir, 'crash'),
+    });
+    try {
+      logger.info('viewport.unresponsive', { marker: 'same-turn' });
+      const health = await (ctl as unknown as { dispatch: (m: string, p: Record<string, unknown>) => Promise<any> }).dispatch(
+        'browser_health',
+        { lines: 10 },
+      );
+      expect(JSON.stringify(health.recentLogs)).toContain('same-turn');
+    } finally {
+      mgr.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

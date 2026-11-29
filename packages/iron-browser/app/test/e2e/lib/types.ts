@@ -338,6 +338,7 @@ export interface ControlSocketClientApi {
 }
 
 export interface LaunchOptions {
+  appRoot?: string;
   smoke?: boolean;
   smokeExitMs?: number;
   initialUrl?: string;

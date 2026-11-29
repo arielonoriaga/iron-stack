@@ -12,6 +12,8 @@ import {
 import {
   captureViewport,
   clipUsesDevtools,
+  decodeDevtoolsPng,
+  pngAsBase64,
   viewportWebPreferences,
   type CapturePaintHold,
 } from './offscreen-capture';
@@ -4430,7 +4432,7 @@ export class TabManager implements MirrorViewportLookup {
               ])) as { data?: string; timedOut?: boolean };
 
               if (cdpShot.data) {
-                pngBuf = Buffer.from(cdpShot.data, 'base64');
+                pngBuf = decodeDevtoolsPng(cdpShot.data);
               } else if (cdpShot.timedOut && isWinVisible) {
                 errors.push({
                   stage: 'cdp_capture',
@@ -4555,7 +4557,7 @@ export class TabManager implements MirrorViewportLookup {
                     }),
                   ])) as { data?: string };
                   if (redrawShot.data) {
-                    pngBuf = Buffer.from(redrawShot.data, 'base64');
+                    pngBuf = decodeDevtoolsPng(redrawShot.data);
                   }
                 }
               } finally {
@@ -4646,7 +4648,7 @@ export class TabManager implements MirrorViewportLookup {
             width,
             height,
             bytes: pngBuf.length,
-            pngBase64: pngBuf.toString('base64'),
+            pngBase64: pngAsBase64(pngBuf),
             layoutAudit: audit,
             viewportReport: sizingReport,
           };

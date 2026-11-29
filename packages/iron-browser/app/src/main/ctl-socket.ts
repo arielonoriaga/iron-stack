@@ -140,6 +140,11 @@ export class ControlSocketServer {
   private readonly startedAtMs: number;
   public readonly socketPath: string;
 
+  private recentLogTail(logPath: string, lines: number): string[] {
+    const logger = this.diagnostics.logger;
+    return logger ? logger.tailLines(lines) : tailLogLines(logPath, lines);
+  }
+
   constructor(
     private readonly tabManager: TabManager,
     socketPath?: string,
@@ -293,7 +298,7 @@ export class ControlSocketServer {
       viewport: viewportHint,
     });
     this.syncWatchdogRpcs();
-    this.diagnostics.logger?.info('rpc.begin', {
+    this.diagnostics.logger?.infoBeforeBlockingWork('rpc.begin', {
       id,
       method,
       ...(tabHint ? { tabId: tabHint } : {}),
@@ -1195,7 +1200,7 @@ export class ControlSocketServer {
           activeProfiles: this.tabManager.cpuProfiler.getActiveSessions(),
           viewports: this.tabManager.getViewportHealthSnapshot(),
           lastCrashDump: scanLatestCrashDump(crashDumpsDir),
-          recentLogs: tailLogLines(logPath, lines),
+          recentLogs: this.recentLogTail(logPath, lines),
         };
       }
 

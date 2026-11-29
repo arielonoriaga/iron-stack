@@ -165,7 +165,7 @@ export async function launchElectronSession(
   }
 
   const child = spawn(ELECTRON_BIN, args, {
-    cwd: APP_ROOT,
+    cwd: opts.appRoot ?? APP_ROOT,
     env,
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],

@@ -43,6 +43,18 @@ export function cropRectForImage(
   };
 }
 
+const devtoolsPngBase64 = new WeakMap<Buffer, string>();
+
+export function decodeDevtoolsPng(base64: string): Buffer {
+  const png = Buffer.from(base64, 'base64');
+  devtoolsPngBase64.set(png, base64);
+  return png;
+}
+
+export function pngAsBase64(png: Buffer): string {
+  return devtoolsPngBase64.get(png) ?? png.toString('base64');
+}
+
 const FRESH_FRAME_TIMEOUT_MS = 1000;
 
 export interface CapturePaintHold {

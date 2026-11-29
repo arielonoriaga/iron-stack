@@ -1,6 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
-import { captureViewport, type CapturePaintHold } from '../src/main/offscreen-capture';
+import {
+  captureViewport,
+  decodeDevtoolsPng,
+  pngAsBase64,
+  type CapturePaintHold,
+} from '../src/main/offscreen-capture';
 
 class PaintingWebContents extends EventEmitter {
   invalidateCalls = 0;
@@ -56,5 +61,20 @@ describe('captureViewport paint hold', () => {
     const hold = recordingHold(true);
     await expect(captureViewport(wc as never, undefined, true, hold)).rejects.toThrow('gone');
     expect(hold.events).toEqual(['acquire', 'release']);
+  });
+});
+
+describe('screenshot base64', () => {
+  test('a DevTools capture hands back the base64 it arrived as', () => {
+    const unpaddedFromDevtools = 'iVBORw0KGgo';
+    const png = decodeDevtoolsPng(unpaddedFromDevtools);
+    expect([...png.subarray(0, 4)]).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    expect(png.toString('base64')).not.toBe(unpaddedFromDevtools);
+    expect(pngAsBase64(png)).toBe(unpaddedFromDevtools);
+  });
+
+  test('a capturePage PNG is encoded from its bytes', () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    expect(pngAsBase64(png)).toBe(png.toString('base64'));
   });
 });
