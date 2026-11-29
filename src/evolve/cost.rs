@@ -22,10 +22,13 @@ const SECONDS_PER_DAY: u64 = 86_400;
 const TOP_PROJECTS: usize = 5;
 const TREND_WEEKS: usize = 6;
 const TOP_AGENTS: usize = 5;
-const SCAN_VERSION: u32 = 4;
+const SCAN_VERSION: u32 = 5;
 const LEDGER_MARKER: &str = "ledger.sh record";
 const ASSISTANT_MARKER: &str = "\"type\":\"assistant\"";
 
+static VERIFIED_RECORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"ledger\.sh record\s+\S+\s+\S+\s+\S+\s+verify\s+VERIFIED\b").expect("valid regex")
+});
 static CORRECTION_CALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"capture-correction\.sh\s+[A-Za-z]").expect("valid regex"));
 static PUSHBACK: LazyLock<Regex> = LazyLock::new(|| {
@@ -83,6 +86,8 @@ pub struct TranscriptStats {
     pub pushbacks: u64,
     #[serde(default)]
     pub verify_rows: u64,
+    #[serde(default)]
+    pub verified_changes: u64,
 }
 
 impl TranscriptStats {
@@ -215,6 +220,7 @@ fn collect_usage_markers(line: &str, skills: &mut BTreeSet<String>, servers: &mu
     if line.contains(ASSISTANT_MARKER) {
         stats.corrections += CORRECTION_CALL.find_iter(line).count() as u64;
         stats.verify_rows += line.matches(LEDGER_MARKER).count() as u64;
+        stats.verified_changes += VERIFIED_RECORD.find_iter(line).count() as u64;
     }
     if line.contains("Base directory for this skill") {
         skills.extend(SKILL_LOADED.captures_iter(line).map(|c| c[1].to_owned()));
@@ -461,6 +467,10 @@ pub fn report(query: &CostQuery<'_>, cache_dir_db: &Path) -> Result<Value> {
     let collected = collect(query, cache_dir_db)?;
     let rows = group_sessions(&collected.transcripts, &query.weights);
     let mut value = summarize(&rows, query, collected.files, collected.scanned);
+    let verified: u64 = collected.transcripts.iter().map(|t| t.verified_changes).sum();
+    let total = value["weighted_total"].as_f64().unwrap_or(0.0);
+    value["verified_changes"] = json!(verified);
+    value["tokens_per_verified_change"] = json!(if verified > 0 { total / verified as f64 } else { 0.0 });
     value["subagents_by_type"] = agent_breakdown(&collected.transcripts, &query.weights);
     Ok(value)
 }
@@ -629,6 +639,14 @@ pub fn render_text(report: &Value, max_bytes: usize) -> String {
             kilo(num("/weighted_total"))
         ),
     ];
+    let verified = num("/verified_changes");
+    if verified > 0.0 {
+        lines.push(format!(
+            "verified changes: {} · ~{} weighted tokens per verified change",
+            verified,
+            kilo(num("/tokens_per_verified_change"))
+        ));
+    }
     let listing = num("/skill_listing_bytes_median");
     if listing > 0.0 {
         lines.push(format!("skills listing: median {} bytes per session (~{} tokens)", kilo(listing), kilo(listing / 4.0)));
@@ -691,6 +709,23 @@ mod tests {
         assert_eq!(local_day("2026-11-29T01:30:00.000Z", -3 * 3600).as_deref(), Some("2026-11-28"));
         assert_eq!(local_day("2026-11-29T01:30:00Z", 0).as_deref(), Some("2026-11-29"));
         assert_eq!(local_day("bad", 0), None);
+    }
+
+    #[test]
+    fn only_verified_verify_records_count_as_changes() {
+        let mut stats = TranscriptStats::default();
+        let (mut skills, mut servers) = (BTreeSet::new(), BTreeSet::new());
+        let line = |cmd: &str| format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","input":{{"command":"{cmd}"}}}}]}}}}"#);
+        for cmd in [
+            "~/.claude/hooks/verdicts/ledger.sh record /r feat/x HEAD verify VERIFIED all green",
+            "~/.claude/hooks/verdicts/ledger.sh record /r feat/x HEAD review PASS",
+            "~/.claude/hooks/verdicts/ledger.sh record /r feat/x HEAD verify NEEDS-FIXES",
+            "rg VERIFIED ~/.claude/hooks/verdicts/ledger.sh",
+        ] {
+            collect_usage_markers(&line(cmd), &mut skills, &mut servers, &mut stats);
+        }
+        assert_eq!(stats.verified_changes, 1);
+        assert_eq!(stats.verify_rows, 3);
     }
 
     #[test]
