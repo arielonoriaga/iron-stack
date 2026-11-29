@@ -256,23 +256,28 @@ install_claude_hooks() {
   mkdir -p "$hook_dir"
   install -m 0755 "$src_dir/integration/claude-hooks/iron-recall.sh" "$hook_dir/iron-recall.sh"
   install -m 0755 "$src_dir/integration/claude-hooks/iron-graph-touch.sh" "$hook_dir/iron-graph-touch.sh"
+  install -m 0755 "$src_dir/integration/claude-hooks/iron-evolve-start.sh" "$hook_dir/iron-evolve-start.sh"
   ok "Installed Claude Code hooks -> $hook_dir/"
   if ! command -v jq >/dev/null 2>&1; then
-    warn "jq not found; add PostToolUse hooks manually: Read -> $hook_dir/iron-recall.sh, Edit|Write|MultiEdit -> $hook_dir/iron-graph-touch.sh"
+    warn "jq not found; add hooks manually: PostToolUse Read -> $hook_dir/iron-recall.sh, Edit|Write|MultiEdit -> $hook_dir/iron-graph-touch.sh; SessionStart -> $hook_dir/iron-evolve-start.sh"
     return 0
   fi
   [[ -f "$settings" ]] || printf '{}\n' > "$settings"
   cp -p "$settings" "$settings.iron-backup"
   local merged
-  merged="$(jq --arg recall "bash $hook_dir/iron-recall.sh" --arg touch "bash $hook_dir/iron-graph-touch.sh" '
+  merged="$(jq --arg recall "bash $hook_dir/iron-recall.sh" --arg touch "bash $hook_dir/iron-graph-touch.sh" --arg evolve "bash $hook_dir/iron-evolve-start.sh" '
     def add_hook($matcher; $cmd):
       if ([.hooks.PostToolUse[]?.hooks[]?.command] | index($cmd)) then .
       else .hooks.PostToolUse += [{matcher: $matcher, hooks: [{type: "command", command: $cmd, timeout: 5}]}] end;
-    .hooks //= {} | .hooks.PostToolUse //= []
+    def add_start($cmd):
+      if ([.hooks.SessionStart[]?.hooks[]?.command] | index($cmd)) then .
+      else .hooks.SessionStart += [{hooks: [{type: "command", command: $cmd, timeout: 5}]}] end;
+    .hooks //= {} | .hooks.PostToolUse //= [] | .hooks.SessionStart //= []
     | add_hook("Read"; $recall)
-    | add_hook("Edit|Write|MultiEdit"; $touch)' "$settings")"
+    | add_hook("Edit|Write|MultiEdit"; $touch)
+    | add_start($evolve)' "$settings")"
   printf '%s\n' "$merged" > "$settings.iron-tmp" && mv "$settings.iron-tmp" "$settings"
-  ok "Registered PostToolUse hooks in $settings (backup: $settings.iron-backup)"
+  ok "Registered PostToolUse and SessionStart hooks in $settings (backup: $settings.iron-backup)"
   if [[ ! -f "$IRON_DATA_DIR/system-graph.json" ]]; then
     warn "System graph is off until you create $IRON_DATA_DIR/system-graph.json (template: $src_dir/integration/system-graph.example.json)"
   fi

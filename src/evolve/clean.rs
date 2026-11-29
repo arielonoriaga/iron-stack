@@ -142,19 +142,78 @@ fn inventory(query: &CleanQuery<'_>) -> Inventory {
         .unwrap_or_default();
     let mut mcp_servers = BTreeSet::new();
     if let Some(config) = read_any_json(query.claude_json) {
-        let mut add = |servers: Option<&Value>| {
-            if let Some(map) = servers.and_then(Value::as_object) {
-                mcp_servers.extend(map.keys().cloned());
-            }
-        };
-        add(config.get("mcpServers"));
-        if let Some(projects) = config.get("projects").and_then(Value::as_object) {
+        mcp_servers.extend(server_names(config.get(MCP_SERVERS_KEY)));
+        if let Some(projects) = config.get(PROJECTS_KEY).and_then(Value::as_object) {
             for project in projects.values() {
-                add(project.get("mcpServers"));
+                let disabled: BTreeSet<String> = server_names_list(project.get(DISABLED_MCP_KEY));
+                mcp_servers.extend(server_names(project.get(MCP_SERVERS_KEY)).filter(|name| !disabled.contains(name)));
             }
         }
     }
     Inventory { skills, overrides, mcp_servers }
+}
+
+const MCP_SERVERS_KEY: &str = "mcpServers";
+const PROJECTS_KEY: &str = "projects";
+const DISABLED_MCP_KEY: &str = "disabledMcpServers";
+const CLAUDE_JSON_BACKUP_SUFFIX: &str = ".iron-evolve-backup";
+const PRIVATE_MODE: u32 = 0o600;
+
+fn write_preserving_mode(original: &Path, target: &Path, body: &str) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mode = fs::metadata(original).map(|m| m.permissions().mode() & 0o777).unwrap_or(PRIVATE_MODE);
+    let mut file = fs::OpenOptions::new().create(true).write(true).truncate(true).mode(PRIVATE_MODE).open(target)?;
+    std::io::Write::write_all(&mut file, body.as_bytes())?;
+    fs::set_permissions(target, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+fn replace_file(path: &Path, previous: &str, body: &str, backup: &Path) -> Result<()> {
+    if !backup.exists() {
+        write_preserving_mode(path, backup, previous).with_context(|| format!("cannot back up {}", path.display()))?;
+    }
+    let tmp = PathBuf::from(format!("{}.iron-evolve-{}", path.display(), std::process::id()));
+    write_preserving_mode(path, &tmp, body)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn server_names(servers: Option<&Value>) -> impl Iterator<Item = String> + '_ {
+    servers.and_then(Value::as_object).into_iter().flat_map(|map| map.keys().cloned())
+}
+
+fn server_names_list(list: Option<&Value>) -> BTreeSet<String> {
+    list.and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn disable_mcp_server(claude_json: &Path, server: &str) -> Result<Vec<String>> {
+    let raw = read_private_file_lenient(claude_json)?;
+    let mut config: Value = serde_json::from_str(&raw).with_context(|| format!("invalid JSON in {}", claude_json.display()))?;
+    let mut manual = Vec::new();
+    if config.get(MCP_SERVERS_KEY).and_then(Value::as_object).is_some_and(|m| m.contains_key(server)) {
+        manual.push(format!("'{server}' is a user-scope server: remove it with claude mcp remove -s user {server}"));
+    }
+    let mut changed = 0;
+    if let Some(projects) = config.get_mut(PROJECTS_KEY).and_then(Value::as_object_mut) {
+        for project in projects.values_mut() {
+            let defines = project.get(MCP_SERVERS_KEY).and_then(Value::as_object).is_some_and(|m| m.contains_key(server));
+            let Some(object) = project.as_object_mut().filter(|_| defines) else { continue };
+            let list = object.entry(DISABLED_MCP_KEY).or_insert_with(|| json!([]));
+            if let Some(items) = list.as_array_mut()
+                && !items.iter().any(|v| v.as_str() == Some(server))
+            {
+                items.push(json!(server));
+                changed += 1;
+            }
+        }
+    }
+    if changed > 0 {
+        let backup = PathBuf::from(format!("{}{CLAUDE_JSON_BACKUP_SUFFIX}", claude_json.display()));
+        replace_file(claude_json, &raw, &(serde_json::to_string_pretty(&config)? + "\n"), &backup)?;
+    }
+    Ok(manual)
 }
 
 fn normalize_server(name: &str) -> String {
@@ -281,16 +340,14 @@ fn hide_skill(claude_root: &Path, skill: &str) -> Result<()> {
     let path = claude_root.join(SETTINGS_FILE);
     let raw = if path.exists() { read_private_file_lenient(&path)? } else { "{}".to_owned() };
     let mut settings: Value = serde_json::from_str(&raw).with_context(|| format!("invalid JSON in {}", path.display()))?;
-    let backup = claude_root.join(SETTINGS_BACKUP);
-    fs::write(&backup, &raw).with_context(|| format!("cannot back up {}", path.display()))?;
     let object = settings.as_object_mut().context("settings.json is not a JSON object")?;
     let overrides = object.entry(SKILL_OVERRIDES_KEY).or_insert_with(|| json!({}));
     let map = overrides.as_object_mut().context("skillOverrides is not an object")?;
     map.insert(skill.to_owned(), json!(HIDDEN_OVERRIDE.as_str()));
-    let tmp = path.with_extension("json.iron-evolve-tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(&settings)? + "\n")?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    if !path.exists() {
+        write_preserving_mode(&path, &path, "{}")?;
+    }
+    replace_file(&path, &raw, &(serde_json::to_string_pretty(&settings)? + "\n"), &claude_root.join(SETTINGS_BACKUP))
 }
 
 fn read_private_file_lenient(path: &Path) -> Result<String> {
@@ -301,7 +358,7 @@ fn read_private_file_lenient(path: &Path) -> Result<String> {
     Ok(fs::read_to_string(path)?)
 }
 
-pub fn decide(db: &Path, claude_root: &Path, ids: &[String], accept: bool) -> Result<Value> {
+pub fn decide(db: &Path, claude_root: &Path, claude_json: &Path, ids: &[String], accept: bool) -> Result<Value> {
     let mut proposals = load_proposals(db)?;
     let mut done = Vec::new();
     let mut manual = Vec::new();
@@ -317,7 +374,7 @@ pub fn decide(db: &Path, claude_root: &Path, ids: &[String], accept: bool) -> Re
             proposal.baseline_startup_median = startup_median_since(db, claude_root, None, Some(&now))?;
             match proposal.kind {
                 ProposalKind::SkillHide => hide_skill(claude_root, &proposal.target)?,
-                ProposalKind::McpDisable => manual.push(format!("disable MCP server '{}' (claude mcp remove {} or /mcp)", proposal.target, proposal.target)),
+                ProposalKind::McpDisable => manual.extend(disable_mcp_server(claude_json, &proposal.target)?),
             }
             proposal.status = ProposalStatus::Accepted;
         } else {
@@ -381,7 +438,7 @@ mod tests {
         }
         fs::write(root.join("settings.json"), r#"{"zeta":1,"skillOverrides":{"hidden":"user-invocable-only"},"alpha":2}"#).unwrap();
         let claude_json = dir.path().join(".claude.json");
-        fs::write(&claude_json, r#"{"mcpServers":{"busy-server":{},"idle-server":{}},"projects":{"/p":{"mcpServers":{"proj-server":{}}}}}"#).unwrap();
+        fs::write(&claude_json, r#"{"mcpServers":{"busy-server":{},"idle-server":{}},"projects":{"/p":{"mcpServers":{"proj-server":{},"off-server":{},"idle-proj":{}},"disabledMcpServers":["off-server"]}}}"#).unwrap();
         (dir, root, claude_json)
     }
 
@@ -393,10 +450,35 @@ mod tests {
         let (sessions, found) = detect(&query, &used);
         assert_eq!(sessions, 2);
         let ids: Vec<String> = found.iter().map(|(k, t, _)| format!("{}:{t}", k.as_str())).collect();
-        assert_eq!(ids, vec!["skill_hide:idle-skill", "mcp_disable:idle-server"]);
+        assert_eq!(ids, vec!["skill_hide:idle-skill", "mcp_disable:idle-proj", "mcp_disable:idle-server"]);
         assert_eq!(found[0].2, Some(skill_listing_tokens("idle-skill", "Never used but long description here")));
         let too_few = CleanQuery { min_sessions: 3, ..query };
         assert!(detect(&too_few, &used).1.is_empty());
+    }
+
+    #[test]
+    fn disabling_a_project_server_adds_it_to_the_project_list_once_and_backs_up() {
+        let (dir, _root, claude_json) = fixture();
+        assert!(disable_mcp_server(&claude_json, "idle-proj").unwrap().is_empty());
+        assert!(disable_mcp_server(&claude_json, "idle-proj").unwrap().is_empty());
+        let config: Value = serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+        assert_eq!(config["projects"]["/p"]["disabledMcpServers"], json!(["off-server", "idle-proj"]));
+        assert_eq!(disable_mcp_server(&claude_json, "idle-server").unwrap().len(), 1, "user-scope servers are left to the owner");
+        let backup = dir.path().join(".claude.json.iron-evolve-backup");
+        assert!(!fs::read_to_string(&backup).unwrap().contains("idle-proj\"]"), "the backup keeps the original, not a later edit");
+        disable_mcp_server(&claude_json, "proj-server").unwrap();
+        assert!(!fs::read_to_string(&backup).unwrap().contains("\"proj-server\"]"));
+    }
+
+    #[test]
+    fn replaced_files_keep_their_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _root, claude_json) = fixture();
+        fs::set_permissions(&claude_json, fs::Permissions::from_mode(0o600)).unwrap();
+        disable_mcp_server(&claude_json, "idle-proj").unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&claude_json), 0o600);
+        assert_eq!(mode(&dir.path().join(".claude.json.iron-evolve-backup")), 0o600);
     }
 
     #[test]
@@ -416,7 +498,7 @@ mod tests {
             decided_at: None,
             baseline_startup_median: None,
         }]).unwrap();
-        let out = decide(&db, &root, &["skill_hide:idle-skill".into()], true).unwrap();
+        let out = decide(&db, &root, &dir.path().join(".claude.json"), &["skill_hide:idle-skill".into()], true).unwrap();
         assert_eq!(out["decided"][0], "skill_hide:idle-skill");
         let raw = fs::read_to_string(root.join("settings.json")).unwrap();
         let settings: Value = serde_json::from_str(&raw).unwrap();
@@ -425,7 +507,7 @@ mod tests {
         assert!(raw.find("zeta").unwrap() < raw.find("alpha").unwrap(), "{raw}");
         assert!(root.join(SETTINGS_BACKUP).exists());
         assert_eq!(load_proposals(&db).unwrap()[0].status, ProposalStatus::Accepted);
-        let again = decide(&db, &root, &["skill_hide:idle-skill".into()], true).unwrap();
+        let again = decide(&db, &root, &dir.path().join(".claude.json"), &["skill_hide:idle-skill".into()], true).unwrap();
         assert_eq!(again["decided"], json!([]));
     }
 }

@@ -380,3 +380,10 @@ iron evolve cost --since-days 7 --project my-repo --json
 
 It is the measurement base of `iron evolve` (see `docs/design/iron-evolve.md`): cleanups and rule changes are judged by how they move these numbers without lowering quality.
 
+
+### Self-cleaning and rule trials (`iron evolve clean`, `iron evolve trial`)
+
+`iron evolve clean` compares what is installed with what the transcripts show was used: skills never loaded and MCP servers never called in the window become proposals, each with the startup tokens it costs. Nothing changes until you run `iron evolve accept <id>` (hides the skill via `skillOverrides`, or adds the server to the project's `disabledMcpServers`; both files are backed up first) or `iron evolve reject <id>`.
+
+`iron evolve trial` tests a one-line working rule before it becomes permanent. `propose` stores the text, `start <id> --sha <8 chars>` approves that exact text, and the SessionStart hook shows it to a random half of sessions (decided by a hash of the trial and session ids, so every device agrees). Once a day `score` compares the two halves: cost per user turn (Mann-Whitney), share of sessions with a correction (Fisher exact) and how often work was checked. A rule that makes sessions cheaper without more corrections or less checking is marked `promote` for you to adopt; a harmful one stops itself. Up to 3 rules run at once, each with its own split. Kill switch: `touch ~/.claude/evolve/evolve.off` or `IRON_EVOLVE=0`.
+

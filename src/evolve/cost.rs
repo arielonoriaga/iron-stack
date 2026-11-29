@@ -21,7 +21,14 @@ const SECONDS_PER_DAY: u64 = 86_400;
 const TOP_PROJECTS: usize = 5;
 const TREND_WEEKS: usize = 6;
 const TOP_AGENTS: usize = 5;
-const SCAN_VERSION: u32 = 2;
+const SCAN_VERSION: u32 = 3;
+const CORRECTION_MARKER: &str = "capture-correction.sh";
+const LEDGER_MARKER: &str = "ledger.sh record";
+const ASSISTANT_MARKER: &str = "\"type\":\"assistant\"";
+
+static PUSHBACK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(no\b|nop\b|te dije|no era|eso no|that's not|that is not|wrong|i said|not what)").expect("valid regex")
+});
 const META_SUFFIX: &str = ".meta.json";
 
 static SKILL_LOADED: LazyLock<Regex> =
@@ -68,6 +75,12 @@ pub struct TranscriptStats {
     pub agent_type: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub corrections: u64,
+    #[serde(default)]
+    pub pushbacks: u64,
+    #[serde(default)]
+    pub verify_rows: u64,
 }
 
 impl TranscriptStats {
@@ -173,7 +186,7 @@ pub fn scan_transcript(path: &Path, project: &str, session_id: &str, subagent: b
             stats.cache_read += read;
             stats.output += out;
         } else if maybe_user && is_typed_user_prompt(&value) {
-            stats.user_turns += 1;
+            count_typed_prompt(&value, &mut stats);
         }
     }
     stats.skills_used = skills.into_iter().collect();
@@ -181,7 +194,25 @@ pub fn scan_transcript(path: &Path, project: &str, session_id: &str, subagent: b
     Ok(stats)
 }
 
+fn count_typed_prompt(value: &Value, stats: &mut TranscriptStats) {
+    stats.user_turns += 1;
+    if prompt_text(value).is_some_and(|text| PUSHBACK.is_match(text)) {
+        stats.pushbacks += 1;
+    }
+}
+
+fn prompt_text(value: &Value) -> Option<&str> {
+    let content = value.pointer("/message/content")?;
+    content.as_str().or_else(|| {
+        content.as_array()?.iter().find_map(|block| block.get("text").and_then(Value::as_str))
+    })
+}
+
 fn collect_usage_markers(line: &str, skills: &mut BTreeSet<String>, servers: &mut BTreeSet<String>, stats: &mut TranscriptStats) {
+    if line.contains(ASSISTANT_MARKER) {
+        stats.corrections += line.matches(CORRECTION_MARKER).count() as u64;
+        stats.verify_rows += line.matches(LEDGER_MARKER).count() as u64;
+    }
     if line.contains("Base directory for this skill") {
         skills.extend(SKILL_LOADED.captures_iter(line).map(|c| c[1].to_owned()));
     }

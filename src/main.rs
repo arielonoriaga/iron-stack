@@ -45,6 +45,48 @@ enum Command {
     },
 }
 
+#[derive(clap::Args)]
+struct DecideArgs {
+    #[arg(required = true)]
+    ids: Vec<String>,
+    #[arg(long)]
+    claude_root: Option<PathBuf>,
+    #[arg(long)]
+    claude_json: Option<PathBuf>,
+}
+
+const IRON_HOST_ENV: &str = "IRON_HOST";
+const IRON_EVOLVE_DIR_ENV: &str = "IRON_EVOLVE_DIR";
+
+#[derive(Subcommand)]
+enum TrialCommand {
+    Propose {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        text: String,
+    },
+    Start {
+        id: String,
+        #[arg(long)]
+        sha: String,
+    },
+    Stop {
+        id: String,
+    },
+    List,
+    Inject {
+        #[arg(long)]
+        session: String,
+    },
+    Score {
+        #[arg(long)]
+        claude_root: Option<PathBuf>,
+        #[arg(long)]
+        decide: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum EvolveCommand {
     Clean {
@@ -65,17 +107,15 @@ enum EvolveCommand {
         #[arg(long, default_value_t = output::DEFAULT_BUDGET)]
         max_bytes: usize,
     },
-    Accept {
-        #[arg(required = true)]
-        ids: Vec<String>,
-        #[arg(long)]
-        claude_root: Option<PathBuf>,
-    },
-    Reject {
-        #[arg(required = true)]
-        ids: Vec<String>,
-        #[arg(long)]
-        claude_root: Option<PathBuf>,
+    Accept(DecideArgs),
+    Reject(DecideArgs),
+    Trial {
+        #[command(subcommand)]
+        command: TrialCommand,
+        #[arg(long, global = true)]
+        dir: Option<PathBuf>,
+        #[arg(long, global = true)]
+        host: Option<String>,
     },
     Cost {
         #[arg(long)]
@@ -344,20 +384,49 @@ fn run_evolve(db: &std::path::Path, command: EvolveCommand) -> Result<()> {
             let claude_root = claude_root.map(Ok).unwrap_or_else(|| home_path(".claude"))?;
             evolve::clean::render_proposals(db, &claude_root, all, max_bytes)?
         }
-        EvolveCommand::Accept { ids, claude_root } => {
-            let claude_root = claude_root.map(Ok).unwrap_or_else(|| home_path(".claude"))?;
-            output::encode(&evolve::clean::decide(db, &claude_root, &ids, true)?)?
-        }
-        EvolveCommand::Reject { ids, claude_root } => {
-            let claude_root = claude_root.map(Ok).unwrap_or_else(|| home_path(".claude"))?;
-            output::encode(&evolve::clean::decide(db, &claude_root, &ids, false)?)?
-        }
+        EvolveCommand::Accept(args) => decide_proposals(db, args, true)?,
+        EvolveCommand::Reject(args) => decide_proposals(db, args, false)?,
+        EvolveCommand::Trial { command, dir, host } => run_trial(db, command, dir, host)?,
         EvolveCommand::Cost { claude_root, since_days, project, json, max_bytes } => {
             run_cost(db, claude_root, since_days, project, json, max_bytes)?
         }
     };
     io::stdout().write_all(text.as_bytes())?;
     Ok(())
+}
+
+fn decide_proposals(db: &std::path::Path, args: DecideArgs, accept: bool) -> Result<String> {
+    let claude_root = args.claude_root.map(Ok).unwrap_or_else(|| home_path(".claude"))?;
+    let claude_json = args.claude_json.map(Ok).unwrap_or_else(|| home_path(".claude.json"))?;
+    output::encode(&evolve::clean::decide(db, &claude_root, &claude_json, &args.ids, accept)?)
+}
+
+fn local_host() -> String {
+    std::env::var(IRON_HOST_ENV)
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_owned()))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "local".to_owned())
+}
+
+fn run_trial(db: &std::path::Path, command: TrialCommand, dir: Option<PathBuf>, host: Option<String>) -> Result<String> {
+    use evolve::trial;
+    let dir = match dir.or_else(|| std::env::var_os(IRON_EVOLVE_DIR_ENV).map(PathBuf::from)) {
+        Some(dir) => dir,
+        None => home_path(".claude/evolve")?,
+    };
+    let host = host.unwrap_or_else(local_host);
+    Ok(match command {
+        TrialCommand::Propose { title, text } => output::encode(&serde_json::to_value(trial::propose(&dir, &title, &text)?)?)?,
+        TrialCommand::Start { id, sha } => output::encode(&serde_json::to_value(trial::start(&dir, &id, &sha)?)?)?,
+        TrialCommand::Stop { id } => output::encode(&serde_json::to_value(trial::stop(&dir, &id)?)?)?,
+        TrialCommand::List => trial::render_list(&dir)?,
+        TrialCommand::Inject { session } => trial::inject(&dir, &session, &host)?,
+        TrialCommand::Score { claude_root, decide } => {
+            let claude_root = claude_root.map(Ok).unwrap_or_else(|| home_path(".claude"))?;
+            output::encode(&trial::score(&dir, &host, &claude_root, db, decide)?)?
+        }
+    })
 }
 
 fn run_cost(

@@ -181,6 +181,14 @@ Each installation can report **generic** findings back to the iron-stack project
 - **Dedupe & population fitness**: before posting, search the repo for the fingerprint label; if found, add a 👍 reaction instead of a new issue. Maintainers sort by fingerprint counts — how many installations hit the same problem is the cross-user fitness signal.
 - **Transport**: `gh issue create --repo arielonoriaga/iron-stack --label evolve-report` when `gh` is authenticated; otherwise print a prefilled issue URL. PRs (generic gene text into skills/docs via fork) are a later step, also user-confirmed.
 
+## Step 3 as built (2026-11-29, supersedes the queue.sh trial flow above where they differ)
+- Trials live in iron, not in queue.sh, so any user gets them: `iron evolve trial propose|start|stop|list|inject|score`, state in `~/.claude/evolve/` (`trials.json`, per-host `exposures-<host>.jsonl` and `facts-<host>.jsonl`, so devices never write the same file).
+- Approval binds the text: `start <id> --sha <first 8 of sha256(text)>`; inject re-checks the hash and the lint every session.
+- Up to 3 trials run at once (factorial): each has its own hash split, so each is compared marginally. Total injected text stays under 1024 bytes.
+- Signals come from the transcripts themselves: weighted cost per user turn (primary for cost genes), sessions with a capture-correction call, pushback prompts, sessions that recorded a verify/review row. Facts are computed on the device that owns the transcripts and merged across devices.
+- Decision: harm at ≥20 per arm (corrections Fisher p ≤ 0.10, or cost higher MW p ≤ 0.05) → retire; at ≥40 per arm and ≥7 days, cheaper (MW p ≤ 0.10) with no correction harm and checking ≥ 0.7× control → promote, else inconclusive; 30 days → inconclusive. Only the hub (no IRON_REMOTE_HOST) applies outcomes.
+- G1 (escaped defects) is not computed yet: escaped rows carry no session.
+
 ## MVP order (revised)
 1. Cost reader (transcripts → per-session cost/startup load) + `iron evolve cost` report — immediately useful, zero risk.
 2. Self-clean detectors with exact startup-load savings → pending-queue proposals (owner approves).
