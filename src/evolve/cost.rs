@@ -1,8 +1,11 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use regex::Regex;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -17,6 +20,16 @@ const SUBAGENT_DIR: &str = "subagents";
 const SECONDS_PER_DAY: u64 = 86_400;
 const TOP_PROJECTS: usize = 5;
 const TREND_WEEKS: usize = 6;
+const TOP_AGENTS: usize = 5;
+const SCAN_VERSION: u32 = 2;
+const META_SUFFIX: &str = ".meta.json";
+
+static SKILL_LOADED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"Base directory for this skill: [^\x22\\]*/skills/([A-Za-z0-9_.:-]+)").expect("valid regex"));
+static SLASH_COMMAND: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<command-name>/([A-Za-z0-9_.:-]+)</command-name>").expect("valid regex"));
+static MCP_TOOL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""name"\s*:\s*"mcp__([A-Za-z0-9_-]+?)__"#).expect("valid regex"));
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CostWeights {
@@ -45,6 +58,16 @@ pub struct TranscriptStats {
     pub output: u64,
     pub assistant_messages: u64,
     pub user_turns: u64,
+    #[serde(default)]
+    pub skill_listing_bytes: u64,
+    #[serde(default)]
+    pub skills_used: Vec<String>,
+    #[serde(default)]
+    pub mcp_servers_used: Vec<String>,
+    #[serde(default)]
+    pub agent_type: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl TranscriptStats {
@@ -58,6 +81,8 @@ impl TranscriptStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CacheEntry {
+    #[serde(default)]
+    version: u32,
     size: u64,
     mtime: u64,
     stats: TranscriptStats,
@@ -118,8 +143,11 @@ pub fn scan_transcript(path: &Path, project: &str, session_id: &str, subagent: b
         ..TranscriptStats::default()
     };
     let mut seen_messages: HashSet<String> = HashSet::new();
+    let mut skills: BTreeSet<String> = BTreeSet::new();
+    let mut servers: BTreeSet<String> = BTreeSet::new();
     for line in BufReader::new(file).lines() {
         let Ok(line) = line else { continue };
+        collect_usage_markers(&line, &mut skills, &mut servers, &mut stats);
         let has_usage = line.contains("\"usage\"");
         let maybe_user = line.contains("\"type\":\"user\"");
         if !has_usage && !maybe_user && stats.started.is_some() {
@@ -148,7 +176,42 @@ pub fn scan_transcript(path: &Path, project: &str, session_id: &str, subagent: b
             stats.user_turns += 1;
         }
     }
+    stats.skills_used = skills.into_iter().collect();
+    stats.mcp_servers_used = servers.into_iter().collect();
     Ok(stats)
+}
+
+fn collect_usage_markers(line: &str, skills: &mut BTreeSet<String>, servers: &mut BTreeSet<String>, stats: &mut TranscriptStats) {
+    if line.contains("Base directory for this skill") {
+        skills.extend(SKILL_LOADED.captures_iter(line).map(|c| c[1].to_owned()));
+    }
+    if line.contains("<command-name>") {
+        skills.extend(SLASH_COMMAND.captures_iter(line).map(|c| c[1].to_owned()));
+    }
+    if line.contains("mcp__") {
+        servers.extend(MCP_TOOL.captures_iter(line).map(|c| c[1].to_owned()));
+    }
+    if line.contains("\"skill_listing\"")
+        && let Ok(value) = serde_json::from_str::<Value>(line)
+        && let Some(listing) = value.pointer("/attachment/content").and_then(Value::as_str)
+    {
+        stats.skill_listing_bytes = stats.skill_listing_bytes.max(listing.len() as u64);
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentMeta {
+    agent_type: Option<String>,
+    model: Option<String>,
+}
+
+fn read_agent_meta(transcript: &Path) -> AgentMeta {
+    let meta_path = transcript.with_file_name(format!("{}{META_SUFFIX}", stem(transcript)));
+    fs::read_to_string(meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
 }
 
 fn file_times(path: &Path) -> Option<(u64, u64)> {
@@ -211,7 +274,7 @@ fn scan_all(files: &[TranscriptFile], cache: &mut HashMap<String, CacheEntry>) -
     let key = |f: &TranscriptFile| f.path.to_string_lossy().into_owned();
     let stale: Vec<&TranscriptFile> = files
         .iter()
-        .filter(|f| cache.get(&key(f)).is_none_or(|c| c.size != f.size || c.mtime != f.mtime))
+        .filter(|f| cache.get(&key(f)).is_none_or(|c| c.version != SCAN_VERSION || c.size != f.size || c.mtime != f.mtime))
         .collect();
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(1);
     let chunk = stale.len().div_ceil(workers).max(1);
@@ -224,7 +287,14 @@ fn scan_all(files: &[TranscriptFile], cache: &mut HashMap<String, CacheEntry>) -
                         .filter_map(|f| {
                             scan_transcript(&f.path, &f.project, &f.session_id, f.subagent)
                                 .ok()
-                                .map(|stats| (key(f), CacheEntry { size: f.size, mtime: f.mtime, stats }))
+                                .map(|mut stats| {
+                                    if f.subagent {
+                                        let meta = read_agent_meta(&f.path);
+                                        stats.agent_type = meta.agent_type;
+                                        stats.model = meta.model;
+                                    }
+                                    (key(f), CacheEntry { version: SCAN_VERSION, size: f.size, mtime: f.mtime, stats })
+                                })
                         })
                         .collect::<Vec<_>>()
                 })
@@ -264,7 +334,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -293,6 +363,7 @@ struct SessionRow {
     own_cost: f64,
     subagent_cost: f64,
     user_turns: u64,
+    skill_listing_bytes: u64,
 }
 
 fn group_sessions(stats: &[TranscriptStats], w: &CostWeights) -> Vec<SessionRow> {
@@ -305,6 +376,7 @@ fn group_sessions(stats: &[TranscriptStats], w: &CostWeights) -> Vec<SessionRow>
             own_cost: 0.0,
             subagent_cost: 0.0,
             user_turns: 0,
+            skill_listing_bytes: 0,
         });
         if s.subagent {
             row.subagent_cost += s.weighted(w);
@@ -313,6 +385,7 @@ fn group_sessions(stats: &[TranscriptStats], w: &CostWeights) -> Vec<SessionRow>
             row.startup_load = s.startup_load;
             row.user_turns += s.user_turns;
             row.started = s.started.clone();
+            row.skill_listing_bytes = s.skill_listing_bytes;
         }
     }
     sessions.into_values().filter(|r| r.startup_load > 0).collect()
@@ -339,7 +412,40 @@ fn kilo(v: f64) -> String {
     }
 }
 
+pub struct CollectedStats {
+    pub transcripts: Vec<TranscriptStats>,
+    pub files: usize,
+    pub scanned: usize,
+}
+
 pub fn report(query: &CostQuery<'_>, cache_dir_db: &Path) -> Result<Value> {
+    let collected = collect(query, cache_dir_db)?;
+    let rows = group_sessions(&collected.transcripts, &query.weights);
+    let mut value = summarize(&rows, query, collected.files, collected.scanned);
+    value["subagents_by_type"] = agent_breakdown(&collected.transcripts, &query.weights);
+    Ok(value)
+}
+
+fn agent_breakdown(stats: &[TranscriptStats], w: &CostWeights) -> Value {
+    let mut by_type: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    for s in stats.iter().filter(|s| s.subagent) {
+        by_type.entry(s.agent_type.as_deref().unwrap_or("unknown")).or_default().push(s.weighted(w));
+    }
+    let total: f64 = by_type.values().flatten().sum();
+    let mut rows: Vec<(&str, Vec<f64>)> = by_type.into_iter().map(|(k, v)| (k, sorted(v))).collect();
+    rows.sort_by(|a, b| b.1.iter().sum::<f64>().total_cmp(&a.1.iter().sum::<f64>()));
+    Value::Array(
+        rows.into_iter()
+            .take(TOP_AGENTS)
+            .map(|(agent, costs)| {
+                let sum: f64 = costs.iter().sum();
+                json!({"agent": agent, "runs": costs.len(), "share": if total > 0.0 { sum / total } else { 0.0 }, "median_cost": percentile(&costs, 0.5)})
+            })
+            .collect(),
+    )
+}
+
+pub fn collect(query: &CostQuery<'_>, cache_dir_db: &Path) -> Result<CollectedStats> {
     let cutoff = now_secs().saturating_sub(query.since_days * SECONDS_PER_DAY);
     let files = discover(query.claude_root, cutoff, query.project);
     let cache_path = sibling_path(cache_dir_db, CACHE_FILE);
@@ -359,8 +465,7 @@ pub fn report(query: &CostQuery<'_>, cache_dir_db: &Path) -> Result<Value> {
         retained.extend(live);
         write_private_file_atomic(path, "evolve cost cache", &serde_json::to_string(&retained)?)?;
     }
-    let rows = group_sessions(&stats, &query.weights);
-    Ok(summarize(&rows, query, files.len(), scanned))
+    Ok(CollectedStats { transcripts: stats, files: files.len(), scanned })
 }
 
 fn summarize(rows: &[SessionRow], query: &CostQuery<'_>, files: usize, scanned: usize) -> Value {
@@ -371,6 +476,7 @@ fn summarize(rows: &[SessionRow], query: &CostQuery<'_>, files: usize, scanned: 
             .map(|r| (r.own_cost + r.subagent_cost) / r.user_turns as f64)
             .collect(),
     );
+    let listings = sorted(rows.iter().filter(|r| r.skill_listing_bytes > 0).map(|r| r.skill_listing_bytes as f64).collect());
     let total: f64 = rows.iter().map(|r| r.own_cost + r.subagent_cost).sum();
     let subagent: f64 = rows.iter().map(|r| r.subagent_cost).sum();
     let mut by_project: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
@@ -406,6 +512,7 @@ fn summarize(rows: &[SessionRow], query: &CostQuery<'_>, files: usize, scanned: 
         "sessions": rows.len(),
         "startup_load": {"median": percentile(&startup, 0.5), "p90": percentile(&startup, 0.9), "min": startup.first().copied().unwrap_or(0.0)},
         "cost_per_user_turn_median": percentile(&per_turn, 0.5),
+        "skill_listing_bytes_median": percentile(&listings, 0.5),
         "weighted_total": total,
         "subagent_share": if total > 0.0 { subagent / total } else { 0.0 },
         "weights": {"input": query.weights.input, "cache_write": query.weights.cache_write, "cache_read": query.weights.cache_read, "output": query.weights.output},
@@ -437,6 +544,27 @@ pub fn render_text(report: &Value, max_bytes: usize) -> String {
             kilo(num("/weighted_total"))
         ),
     ];
+    let listing = num("/skill_listing_bytes_median");
+    if listing > 0.0 {
+        lines.push(format!("skills listing: median {} bytes per session (~{} tokens)", kilo(listing), kilo(listing / 4.0)));
+    }
+    if let Some(agents) = report.get("subagents_by_type").and_then(Value::as_array)
+        && !agents.is_empty()
+    {
+        let top: Vec<String> = agents
+            .iter()
+            .map(|a| {
+                format!(
+                    "{} {:.0}% ({} runs, med {})",
+                    a.get("agent").and_then(Value::as_str).unwrap_or("?"),
+                    a.get("share").and_then(Value::as_f64).unwrap_or(0.0) * 100.0,
+                    a.get("runs").and_then(Value::as_u64).unwrap_or(0),
+                    kilo(a.get("median_cost").and_then(Value::as_f64).unwrap_or(0.0))
+                )
+            })
+            .collect();
+        lines.push(format!("subagents by type: {}", top.join(" · ")));
+    }
     if let Some(weeks) = report.get("weekly_startup").and_then(Value::as_array)
         && !weeks.is_empty()
     {

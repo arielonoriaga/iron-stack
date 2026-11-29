@@ -1,0 +1,431 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::aliases::{read_private_file, sibling_path, write_private_file_atomic};
+use crate::evolve::cost::{self, CostQuery, CostWeights, TranscriptStats};
+use crate::output;
+
+const PROPOSALS_FILE: &str = "evolve-proposals.json";
+const PROPOSALS_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const SETTINGS_FILE: &str = "settings.json";
+const SETTINGS_BACKUP: &str = "settings.json.iron-evolve-backup";
+const SETTINGS_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const SKILL_OVERRIDES_KEY: &str = "skillOverrides";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillVisibility {
+    On,
+    NameOnly,
+    UserInvocableOnly,
+    Off,
+}
+
+impl SkillVisibility {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "name-only" => Self::NameOnly,
+            "user-invocable-only" => Self::UserInvocableOnly,
+            "off" => Self::Off,
+            _ => Self::On,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::NameOnly => "name-only",
+            Self::UserInvocableOnly => "user-invocable-only",
+            Self::Off => "off",
+        }
+    }
+
+    fn is_listed(self) -> bool {
+        matches!(self, Self::On | Self::NameOnly)
+    }
+}
+
+const HIDDEN_OVERRIDE: SkillVisibility = SkillVisibility::UserInvocableOnly;
+const BYTES_PER_TOKEN: u64 = 4;
+const LISTING_LINE_OVERHEAD: u64 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalKind {
+    SkillHide,
+    McpDisable,
+}
+
+impl ProposalKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SkillHide => "skill_hide",
+            Self::McpDisable => "mcp_disable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalStatus {
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub id: String,
+    pub kind: ProposalKind,
+    pub target: String,
+    pub status: ProposalStatus,
+    pub sessions_observed: usize,
+    pub window_days: u64,
+    pub est_tokens_per_session: Option<u64>,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+    pub baseline_startup_median: Option<f64>,
+}
+
+pub struct CleanQuery<'a> {
+    pub claude_root: &'a Path,
+    pub claude_json: &'a Path,
+    pub window_days: u64,
+    pub min_sessions: usize,
+}
+
+struct Inventory {
+    skills: BTreeMap<String, u64>,
+    overrides: BTreeMap<String, String>,
+    mcp_servers: BTreeSet<String>,
+}
+
+fn frontmatter_field(text: &str, field: &str) -> Option<String> {
+    let body = text.strip_prefix("---")?;
+    let end = body.find("\n---")?;
+    body[..end].lines().find_map(|line| {
+        line.strip_prefix(field)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .map(|v| v.trim().trim_matches('"').to_owned())
+    })
+}
+
+fn skill_listing_tokens(name: &str, description: &str) -> u64 {
+    (name.len() as u64 + description.len() as u64 + LISTING_LINE_OVERHEAD).div_ceil(BYTES_PER_TOKEN)
+}
+
+fn read_any_json(path: &Path) -> Option<Value> {
+    fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+fn inventory(query: &CleanQuery<'_>) -> Inventory {
+    let mut skills = BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(query.claude_root.join("skills")) {
+        for dir in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            let Ok(text) = fs::read_to_string(dir.join("SKILL.md")) else { continue };
+            let name = frontmatter_field(&text, "name")
+                .or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            let description = frontmatter_field(&text, "description").unwrap_or_default();
+            if !name.is_empty() {
+                let tokens = skill_listing_tokens(&name, &description);
+                skills.insert(name, tokens);
+            }
+        }
+    }
+    let overrides = read_any_json(&query.claude_root.join(SETTINGS_FILE))
+        .and_then(|v| v.get(SKILL_OVERRIDES_KEY).cloned())
+        .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v).ok())
+        .unwrap_or_default();
+    let mut mcp_servers = BTreeSet::new();
+    if let Some(config) = read_any_json(query.claude_json) {
+        let mut add = |servers: Option<&Value>| {
+            if let Some(map) = servers.and_then(Value::as_object) {
+                mcp_servers.extend(map.keys().cloned());
+            }
+        };
+        add(config.get("mcpServers"));
+        if let Some(projects) = config.get("projects").and_then(Value::as_object) {
+            for project in projects.values() {
+                add(project.get("mcpServers"));
+            }
+        }
+    }
+    Inventory { skills, overrides, mcp_servers }
+}
+
+fn normalize_server(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
+}
+
+fn now_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
+    let (y, m, d) = cost::civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+fn proposals_path(db: &Path) -> Result<PathBuf> {
+    sibling_path(db, PROPOSALS_FILE).context("iron evolve requires a durable index path")
+}
+
+pub fn load_proposals(db: &Path) -> Result<Vec<Proposal>> {
+    let path = proposals_path(db)?;
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = read_private_file(&path, "evolve proposals", PROPOSALS_MAX_BYTES)?;
+    serde_json::from_str(&raw).with_context(|| format!("invalid JSON in {}", path.display()))
+}
+
+fn save_proposals(db: &Path, proposals: &[Proposal]) -> Result<()> {
+    let path = proposals_path(db)?;
+    write_private_file_atomic(&path, "evolve proposals", &(serde_json::to_string_pretty(proposals)? + "\n"))
+}
+
+fn usage(stats: &[TranscriptStats]) -> (usize, BTreeSet<String>, BTreeSet<String>) {
+    let sessions = stats.iter().filter(|s| !s.subagent && s.startup_load > 0).count();
+    let skills = stats.iter().flat_map(|s| s.skills_used.iter().cloned()).collect();
+    let servers = stats.iter().flat_map(|s| s.mcp_servers_used.iter().map(|n| normalize_server(n))).collect();
+    (sessions, skills, servers)
+}
+
+pub fn detect(inventory_query: &CleanQuery<'_>, stats: &[TranscriptStats]) -> (usize, Vec<(ProposalKind, String, Option<u64>)>) {
+    let inv = inventory(inventory_query);
+    let (sessions, skills_used, servers_used) = usage(stats);
+    if sessions < inventory_query.min_sessions {
+        return (sessions, Vec::new());
+    }
+    let mut found = Vec::new();
+    for (name, tokens) in &inv.skills {
+        let state = inv.overrides.get(name).map_or(SkillVisibility::On, |raw| SkillVisibility::parse(raw));
+        if state.is_listed() && !skills_used.contains(name) {
+            let saving = if state == SkillVisibility::NameOnly { name.len() as u64 / BYTES_PER_TOKEN + 1 } else { *tokens };
+            found.push((ProposalKind::SkillHide, name.clone(), Some(saving)));
+        }
+    }
+    for server in &inv.mcp_servers {
+        if !servers_used.contains(&normalize_server(server)) {
+            found.push((ProposalKind::McpDisable, server.clone(), None));
+        }
+    }
+    (sessions, found)
+}
+
+pub fn clean(db: &Path, query: &CleanQuery<'_>) -> Result<Value> {
+    let cost_query = CostQuery { claude_root: query.claude_root, since_days: query.window_days, project: None, weights: CostWeights::default() };
+    let collected = cost::collect(&cost_query, db)?;
+    let (sessions, found) = detect(query, &collected.transcripts);
+    let mut proposals = load_proposals(db)?;
+    let known: BTreeSet<String> = proposals.iter().map(|p| p.id.clone()).collect();
+    let mut added = 0;
+    for (kind, target, saving) in found {
+        let id = format!("{}:{}", kind.as_str(), target);
+        if known.contains(&id) {
+            continue;
+        }
+        proposals.push(Proposal {
+            id,
+            kind,
+            target,
+            status: ProposalStatus::Pending,
+            sessions_observed: sessions,
+            window_days: query.window_days,
+            est_tokens_per_session: saving,
+            created_at: now_iso(),
+            decided_at: None,
+            baseline_startup_median: None,
+        });
+        added += 1;
+    }
+    save_proposals(db, &proposals)?;
+    let pending: Vec<&Proposal> = proposals.iter().filter(|p| p.status == ProposalStatus::Pending).collect();
+    let saving: u64 = pending.iter().filter_map(|p| p.est_tokens_per_session).sum();
+    Ok(json!({
+        "sessions_observed": sessions,
+        "min_sessions": query.min_sessions,
+        "enough_data": sessions >= query.min_sessions,
+        "added": added,
+        "pending": pending.len(),
+        "pending_est_tokens_per_session": saving,
+    }))
+}
+
+fn startup_median_since(db: &Path, claude_root: &Path, since: Option<&str>, until: Option<&str>) -> Result<Option<f64>> {
+    let query = CostQuery { claude_root, since_days: 3650, project: None, weights: CostWeights::default() };
+    let collected = cost::collect(&query, db)?;
+    let mut loads: Vec<f64> = collected
+        .transcripts
+        .iter()
+        .filter(|s| !s.subagent && s.startup_load > 0)
+        .filter(|s| {
+            let started = s.started.as_deref().unwrap_or_default();
+            since.is_none_or(|t| started >= t) && until.is_none_or(|t| started < t)
+        })
+        .map(|s| s.startup_load as f64)
+        .collect();
+    if loads.is_empty() {
+        return Ok(None);
+    }
+    loads.sort_by(f64::total_cmp);
+    Ok(Some(loads[loads.len() / 2]))
+}
+
+fn hide_skill(claude_root: &Path, skill: &str) -> Result<()> {
+    let path = claude_root.join(SETTINGS_FILE);
+    let raw = if path.exists() { read_private_file_lenient(&path)? } else { "{}".to_owned() };
+    let mut settings: Value = serde_json::from_str(&raw).with_context(|| format!("invalid JSON in {}", path.display()))?;
+    let backup = claude_root.join(SETTINGS_BACKUP);
+    fs::write(&backup, &raw).with_context(|| format!("cannot back up {}", path.display()))?;
+    let object = settings.as_object_mut().context("settings.json is not a JSON object")?;
+    let overrides = object.entry(SKILL_OVERRIDES_KEY).or_insert_with(|| json!({}));
+    let map = overrides.as_object_mut().context("skillOverrides is not an object")?;
+    map.insert(skill.to_owned(), json!(HIDDEN_OVERRIDE.as_str()));
+    let tmp = path.with_extension("json.iron-evolve-tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(&settings)? + "\n")?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn read_private_file_lenient(path: &Path) -> Result<String> {
+    let len = fs::metadata(path)?.len();
+    if len > SETTINGS_MAX_BYTES {
+        bail!("{} is larger than {} bytes", path.display(), SETTINGS_MAX_BYTES);
+    }
+    Ok(fs::read_to_string(path)?)
+}
+
+pub fn decide(db: &Path, claude_root: &Path, ids: &[String], accept: bool) -> Result<Value> {
+    let mut proposals = load_proposals(db)?;
+    let mut done = Vec::new();
+    let mut manual = Vec::new();
+    for id in ids {
+        let Some(proposal) = proposals.iter_mut().find(|p| &p.id == id) else {
+            bail!("unknown proposal: {id}");
+        };
+        if proposal.status != ProposalStatus::Pending {
+            continue;
+        }
+        let now = now_iso();
+        if accept {
+            proposal.baseline_startup_median = startup_median_since(db, claude_root, None, Some(&now))?;
+            match proposal.kind {
+                ProposalKind::SkillHide => hide_skill(claude_root, &proposal.target)?,
+                ProposalKind::McpDisable => manual.push(format!("disable MCP server '{}' (claude mcp remove {} or /mcp)", proposal.target, proposal.target)),
+            }
+            proposal.status = ProposalStatus::Accepted;
+        } else {
+            proposal.status = ProposalStatus::Rejected;
+        }
+        proposal.decided_at = Some(now);
+        done.push(proposal.id.clone());
+    }
+    save_proposals(db, &proposals)?;
+    Ok(json!({"decided": done, "accepted": accept, "manual_steps": manual}))
+}
+
+pub fn render_proposals(db: &Path, claude_root: &Path, include_decided: bool, max_bytes: usize) -> Result<String> {
+    let proposals = load_proposals(db)?;
+    let pending: Vec<&Proposal> = proposals.iter().filter(|p| p.status == ProposalStatus::Pending).collect();
+    let saving: u64 = pending.iter().filter_map(|p| p.est_tokens_per_session).sum();
+    let mut lines = vec![format!(
+        "evolve proposals: {} pending (~{} startup tokens per session)",
+        pending.len(),
+        saving
+    )];
+    for p in &pending {
+        let est = p.est_tokens_per_session.map_or_else(|| "saving measured after".to_owned(), |t| format!("~{t} tok/session"));
+        lines.push(format!("  {} · unused in {} sessions / {}d · {}", p.id, p.sessions_observed, p.window_days, est));
+    }
+    if include_decided {
+        for p in proposals.iter().filter(|p| p.status != ProposalStatus::Pending) {
+            let measured = match (p.status, p.baseline_startup_median, p.decided_at.as_deref()) {
+                (ProposalStatus::Accepted, Some(before), Some(at)) => startup_median_since(db, claude_root, Some(at), None)?
+                    .map_or_else(|| "no sessions since".to_owned(), |after| format!("startup median {before:.0} → {after:.0}")),
+                _ => String::new(),
+            };
+            lines.push(format!("  [{:?}] {} {}", p.status, p.id, measured).to_lowercase());
+        }
+    }
+    Ok(output::prefix(&(lines.join("\n") + "\n"), max_bytes).to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(session: &str, skills: &[&str], servers: &[&str]) -> TranscriptStats {
+        TranscriptStats {
+            session_id: session.into(),
+            project: "p".into(),
+            startup_load: 30_000,
+            skills_used: skills.iter().map(|s| (*s).to_owned()).collect(),
+            mcp_servers_used: servers.iter().map(|s| (*s).to_owned()).collect(),
+            started: Some("2026-11-20T00:00:00Z".into()),
+            ..TranscriptStats::default()
+        }
+    }
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".claude");
+        for (name, desc) in [("used-skill", "Used often"), ("idle-skill", "Never used but long description here"), ("hidden", "x")] {
+            fs::create_dir_all(root.join("skills").join(name)).unwrap();
+            fs::write(root.join("skills").join(name).join("SKILL.md"), format!("---\nname: {name}\ndescription: {desc}\n---\nbody\n")).unwrap();
+        }
+        fs::write(root.join("settings.json"), r#"{"zeta":1,"skillOverrides":{"hidden":"user-invocable-only"},"alpha":2}"#).unwrap();
+        let claude_json = dir.path().join(".claude.json");
+        fs::write(&claude_json, r#"{"mcpServers":{"busy-server":{},"idle-server":{}},"projects":{"/p":{"mcpServers":{"proj-server":{}}}}}"#).unwrap();
+        (dir, root, claude_json)
+    }
+
+    #[test]
+    fn proposes_only_unused_visible_skills_and_servers_once_enough_sessions_exist() {
+        let (_dir, root, claude_json) = fixture();
+        let query = CleanQuery { claude_root: &root, claude_json: &claude_json, window_days: 30, min_sessions: 2 };
+        let used = vec![stats("a", &["used-skill"], &["busy-server"]), stats("b", &[], &["proj_server"])];
+        let (sessions, found) = detect(&query, &used);
+        assert_eq!(sessions, 2);
+        let ids: Vec<String> = found.iter().map(|(k, t, _)| format!("{}:{t}", k.as_str())).collect();
+        assert_eq!(ids, vec!["skill_hide:idle-skill", "mcp_disable:idle-server"]);
+        assert_eq!(found[0].2, Some(skill_listing_tokens("idle-skill", "Never used but long description here")));
+        let too_few = CleanQuery { min_sessions: 3, ..query };
+        assert!(detect(&too_few, &used).1.is_empty());
+    }
+
+    #[test]
+    fn accepting_a_skill_hide_writes_the_override_keeps_key_order_and_backs_up() {
+        let (dir, root, _claude_json) = fixture();
+        let db = dir.path().join("state/memory.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        save_proposals(&db, &[Proposal {
+            id: "skill_hide:idle-skill".into(),
+            kind: ProposalKind::SkillHide,
+            target: "idle-skill".into(),
+            status: ProposalStatus::Pending,
+            sessions_observed: 2,
+            window_days: 30,
+            est_tokens_per_session: Some(10),
+            created_at: "2026-11-28T00:00:00Z".into(),
+            decided_at: None,
+            baseline_startup_median: None,
+        }]).unwrap();
+        let out = decide(&db, &root, &["skill_hide:idle-skill".into()], true).unwrap();
+        assert_eq!(out["decided"][0], "skill_hide:idle-skill");
+        let raw = fs::read_to_string(root.join("settings.json")).unwrap();
+        let settings: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(settings["skillOverrides"]["idle-skill"], HIDDEN_OVERRIDE.as_str());
+        assert_eq!(settings["skillOverrides"]["hidden"], HIDDEN_OVERRIDE.as_str());
+        assert!(raw.find("zeta").unwrap() < raw.find("alpha").unwrap(), "{raw}");
+        assert!(root.join(SETTINGS_BACKUP).exists());
+        assert_eq!(load_proposals(&db).unwrap()[0].status, ProposalStatus::Accepted);
+        let again = decide(&db, &root, &["skill_hide:idle-skill".into()], true).unwrap();
+        assert_eq!(again["decided"], json!([]));
+    }
+}

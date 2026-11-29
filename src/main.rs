@@ -47,6 +47,36 @@ enum Command {
 
 #[derive(Subcommand)]
 enum EvolveCommand {
+    Clean {
+        #[arg(long)]
+        claude_root: Option<PathBuf>,
+        #[arg(long)]
+        claude_json: Option<PathBuf>,
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        #[arg(long, default_value_t = 20)]
+        min_sessions: usize,
+    },
+    Proposals {
+        #[arg(long)]
+        claude_root: Option<PathBuf>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = output::DEFAULT_BUDGET)]
+        max_bytes: usize,
+    },
+    Accept {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[arg(long)]
+        claude_root: Option<PathBuf>,
+    },
+    Reject {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[arg(long)]
+        claude_root: Option<PathBuf>,
+    },
     Cost {
         #[arg(long)]
         claude_root: Option<PathBuf>,
@@ -297,13 +327,49 @@ fn default_db() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".local/share/iron/memory.db"))
 }
 
+fn home_path(relative: &str) -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("HOME").context("HOME is unset; pass the path explicitly")?).join(relative))
+}
+
 fn run_evolve(db: &std::path::Path, command: EvolveCommand) -> Result<()> {
-    let EvolveCommand::Cost { claude_root, since_days, project, json, max_bytes } = command;
-    output::validate_budget(max_bytes)?;
-    let claude_root = match claude_root {
-        Some(root) => root,
-        None => PathBuf::from(std::env::var_os("HOME").context("HOME is unset; supply --claude-root")?).join(".claude"),
+    let text = match command {
+        EvolveCommand::Clean { claude_root, claude_json, days, min_sessions } => {
+            let claude_root = claude_root.map(Ok).unwrap_or_else(|| home_path(".claude"))?;
+            let claude_json = claude_json.map(Ok).unwrap_or_else(|| home_path(".claude.json"))?;
+            let query = evolve::clean::CleanQuery { claude_root: &claude_root, claude_json: &claude_json, window_days: days, min_sessions };
+            output::encode(&evolve::clean::clean(db, &query)?)?
+        }
+        EvolveCommand::Proposals { claude_root, all, max_bytes } => {
+            output::validate_budget(max_bytes)?;
+            let claude_root = claude_root.map(Ok).unwrap_or_else(|| home_path(".claude"))?;
+            evolve::clean::render_proposals(db, &claude_root, all, max_bytes)?
+        }
+        EvolveCommand::Accept { ids, claude_root } => {
+            let claude_root = claude_root.map(Ok).unwrap_or_else(|| home_path(".claude"))?;
+            output::encode(&evolve::clean::decide(db, &claude_root, &ids, true)?)?
+        }
+        EvolveCommand::Reject { ids, claude_root } => {
+            let claude_root = claude_root.map(Ok).unwrap_or_else(|| home_path(".claude"))?;
+            output::encode(&evolve::clean::decide(db, &claude_root, &ids, false)?)?
+        }
+        EvolveCommand::Cost { claude_root, since_days, project, json, max_bytes } => {
+            run_cost(db, claude_root, since_days, project, json, max_bytes)?
+        }
     };
+    io::stdout().write_all(text.as_bytes())?;
+    Ok(())
+}
+
+fn run_cost(
+    db: &std::path::Path,
+    claude_root: Option<PathBuf>,
+    since_days: u64,
+    project: Option<String>,
+    json: bool,
+    max_bytes: usize,
+) -> Result<String> {
+    output::validate_budget(max_bytes)?;
+    let claude_root = claude_root.map(Ok).unwrap_or_else(|| home_path(".claude"))?;
     let query = evolve::cost::CostQuery {
         claude_root: &claude_root,
         since_days,
@@ -311,9 +377,7 @@ fn run_evolve(db: &std::path::Path, command: EvolveCommand) -> Result<()> {
         weights: evolve::cost::CostWeights::default(),
     };
     let report = evolve::cost::report(&query, db)?;
-    let text = if json { output::encode(&report)? } else { evolve::cost::render_text(&report, max_bytes) };
-    io::stdout().write_all(text.as_bytes())?;
-    Ok(())
+    Ok(if json { output::encode(&report)? } else { evolve::cost::render_text(&report, max_bytes) })
 }
 
 fn run_graph(db: &std::path::Path, command: GraphCommand) -> Result<()> {
