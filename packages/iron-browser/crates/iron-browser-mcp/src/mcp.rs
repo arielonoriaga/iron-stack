@@ -518,6 +518,20 @@ pub fn definitions(hard_max_bytes: usize) -> Value {
                 }
             }
         }),
+        json!({
+            "name": "browser_effects",
+            "description": "Observe-only dual-tab effect ledger: per canonical request key, count real upstream side effects (non-GET/HEAD/OPTIONS HTTP, pings, document POSTs, outbound WebSocket frames) each viewport emitted across page, OOPIF iframe and worker targets, excluding requests request-dedup satisfied from the other viewport; returns duplicateUpstream totals, a per-target-type breakdown and the last N raw entries. reset=true clears the tab's ledger after reading.",
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "tab_id": tab_id,
+                    "reset": {"type": "boolean", "default": false},
+                    "limit": limit
+                }
+            }
+        }),
         emulate_tool,
         profile_tool,
         heap_tool,
@@ -619,7 +633,7 @@ pub fn definitions(hard_max_bytes: usize) -> Value {
     json!({"tools": tools})
 }
 
-const TOOL_NAMES: [&str; 26] = [
+const TOOL_NAMES: [&str; 27] = [
     "browser_tabs",
     "browser_open",
     "browser_navigate",
@@ -635,6 +649,7 @@ const TOOL_NAMES: [&str; 26] = [
     "browser_trace_start",
     "browser_trace_stop",
     "browser_events",
+    "browser_effects",
     "browser_emulate",
     "browser_profile",
     "browser_heap",
@@ -1058,7 +1073,7 @@ mod tests {
     fn all_tools_declare_four_boolean_annotations() {
         let defs = definitions(DEFAULT_MAX_BYTES);
         let tools = defs["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
         assert_eq!(tools.len(), TOOL_NAMES.len());
         for tool in tools {
             let ann = tool["annotations"].as_object().expect("annotations object");
@@ -1177,7 +1192,7 @@ mod tests {
     fn f12_tools_preserve_schema_strictness_and_expose_new_parameters() {
         let defs = definitions(DEFAULT_MAX_BYTES);
         let tools = defs["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
 
         for tool in tools {
             let name = tool["name"].as_str().expect("tool name");

@@ -818,9 +818,13 @@ describe('R2 RequestDedupMiddleware Mock-CDP Integration (src/main/request-dedup
     ]);
 
     const increments: Array<{ wcId: number; delta: number }> = [];
+    const replayFulfilled: Array<{ wcId: number; networkRequestId: string }> = [];
+    const activations: Array<{ wcId: number; enabled: boolean }> = [];
     const dedup = new RequestDedupMiddleware<FakeWebContents>(coordinator, {
       resolveViewportContext: (wcId) => contexts.get(wcId) ?? null,
       onDedupIncrement: (wcId, delta) => increments.push({ wcId, delta }),
+      onReplayFulfilled: (wcId, networkRequestId) => replayFulfilled.push({ wcId, networkRequestId }),
+      onViewportActivation: (wc, enabled) => activations.push({ wcId: wc.id, enabled }),
       clock: opts?.clock,
       ttlMs: opts?.ttlMs,
       inflightWaitTimeoutMs: opts?.inflightWaitTimeoutMs,
@@ -828,7 +832,7 @@ describe('R2 RequestDedupMiddleware Mock-CDP Integration (src/main/request-dedup
     });
     disposables.push(dedup);
 
-    return { coordinator, portrait, landscape, contexts, dedup, increments };
+    return { coordinator, portrait, landscape, contexts, dedup, increments, replayFulfilled, activations };
   }
 
   test('M-01: enforces ctx.active, mainFrameId, non-opaque origin parity, discriminating headers, and tab isolation', async () => {
@@ -970,9 +974,13 @@ describe('R2 RequestDedupMiddleware Mock-CDP Integration (src/main/request-dedup
   });
 
   test('M-03: symmetric first-wins and synchronous FIFO claim prevents double replay on concurrent followers', async () => {
-    const { portrait, landscape, dedup } = setupPairedRig();
+    const { portrait, landscape, dedup, replayFulfilled, activations } = setupPairedRig();
     await dedup.setViewportEnabled(portrait, true);
     await dedup.setViewportEnabled(landscape, true);
+    expect(activations).toEqual([
+      { wcId: portrait.id, enabled: true },
+      { wcId: landscape.id, enabled: true },
+    ]);
 
     const responseHandler = async (method: string) => {
       if (method === 'Fetch.getResponseBody') {
@@ -994,6 +1002,7 @@ describe('R2 RequestDedupMiddleware Mock-CDP Integration (src/main/request-dedup
 
     expect(portrait.debugger.commands.some((c) => c.method === 'Fetch.fulfillRequest' && c.params?.requestId === 'p-follow')).toBe(true);
     expect(dedup.getTabDedupCount('tab-1')).toBe(1);
+    expect(replayFulfilled).toEqual([{ wcId: portrait.id, networkRequestId: 'np1' }]);
 
     // Concurrent claim race: Portrait sends 1 primary; Landscape sends 2 concurrent matching mutations while primary is in-flight
     emitRequestPaused(portrait, { requestId: 'p-race-1', networkId: 'nr1', postData: '{"spin":2}' });

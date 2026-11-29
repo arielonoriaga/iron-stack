@@ -114,6 +114,7 @@ import { DebuggerCoordinator } from './debugger-coordinator';
 import { HeapProfilerManager, type HeapAction } from './heap-profiler';
 import { MirrorRelay, type MirrorViewportLookup } from './mirror-relay';
 import { RequestDedupMiddleware, type DedupViewportContext } from './request-dedup';
+import { EffectLedger } from './effect-ledger';
 import { isWindowAttended, TelemetryService } from './telemetry';
 import {
   cleanupEmptyReservedDownload,
@@ -387,6 +388,7 @@ export class TabManager implements MirrorViewportLookup {
   public readonly webGlInspector: WebGlInspectorManager;
   public readonly mirrorRelay: MirrorRelay;
   public readonly requestDedup: RequestDedupMiddleware<WebContents>;
+  public readonly effectLedger: EffectLedger<WebContents>;
   public readonly wsSseMux: WsSseMux;
   public readonly telemetry: TelemetryService;
   private agentDock: AgentDockManager | null = null;
@@ -415,8 +417,20 @@ export class TabManager implements MirrorViewportLookup {
     );
     this.webGlInspector = new WebGlInspectorManager(this.debuggerCoordinator);
     this.mirrorRelay = new MirrorRelay(this);
+    this.effectLedger = new EffectLedger(this.debuggerCoordinator, {
+      resolveViewport: (wcId) => {
+        const hit = this.findTabAndRoleByWcId(wcId);
+        return hit ? { tabId: hit.tab.id, pane: hit.role } : null;
+      },
+      gestures: this.tabEventBus,
+    });
     this.requestDedup = new RequestDedupMiddleware(this.debuggerCoordinator, {
       resolveViewportContext: (wcId) => this.resolveDedupContext(wcId),
+      onReplayFulfilled: (wcId, networkRequestId, dedupIdentityKey) =>
+        this.effectLedger.markSatisfiedByDedup(wcId, networkRequestId, dedupIdentityKey),
+      onViewportActivation: (wc, enabled) => {
+        void this.effectLedger.syncViewport(wc, enabled);
+      },
       onDedupIncrement: (wcId, countDelta) => {
         const hit = this.findTabAndRoleByWcId(wcId);
         if (!hit) return;
@@ -428,8 +442,7 @@ export class TabManager implements MirrorViewportLookup {
           kind: 'replayed',
           summary: `HTTP idempotent request replayed (+${countDelta})`,
         });
-        // Dedup counter increments are live-only and must never trigger session-state.json writes.
-        this.emitState(false);
+        this.emitLiveOnlyStateWithoutSessionWrite();
       },
     });
     this.wsSseMux = new WsSseMux(
@@ -441,7 +454,7 @@ export class TabManager implements MirrorViewportLookup {
           const hit = this.findTabAndRoleByWcId(wcId);
           if (!hit) return;
           hit.tab.dedupCount += countDelta;
-          this.emitState(false);
+          this.emitLiveOnlyStateWithoutSessionWrite();
         },
       },
     );
@@ -3790,6 +3803,7 @@ export class TabManager implements MirrorViewportLookup {
     this.webGlInspector.disposeWebContents(wc.id);
     this.wsSseMux.disposeWebContents(wc.id);
     this.requestDedup.disposeWebContents(wc.id);
+    this.effectLedger.disposeWebContents(wc.id);
     this.debuggerCoordinator.detach(wc);
     this.detachViewIfStillAttached(view);
     closeWebContentsIfOpen(wc);
@@ -6776,6 +6790,10 @@ export class TabManager implements MirrorViewportLookup {
     };
   }
 
+  private emitLiveOnlyStateWithoutSessionWrite(): ShellState {
+    return this.emitState(false);
+  }
+
   private emitState(markDirty = true): ShellState {
     const state = this.getShellState();
     if (!this.win.isDestroyed()) {
@@ -6876,6 +6894,7 @@ export class TabManager implements MirrorViewportLookup {
     this.heapProfiler.dispose();
     this.webGlInspector.dispose();
     this.requestDedup.dispose();
+    this.effectLedger.dispose();
     this.wsSseMux.dispose();
     this.mirrorRelay.dispose();
     this.tabEventBus.dispose();

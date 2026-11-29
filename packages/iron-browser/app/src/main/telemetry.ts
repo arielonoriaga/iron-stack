@@ -19,7 +19,10 @@ import {
 } from '../shared/incident-grouping';
 import { buildGpuTelemetrySeparation } from '../shared/perf-trace';
 import { classifyGpuStatus, UNKNOWN_GPU_STATUS, withObservedGlRenderer } from '../shared/gpu-status';
-import { DebuggerCoordinator } from './debugger-coordinator';
+import {
+  DebuggerCoordinator,
+  NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS,
+} from './debugger-coordinator';
 import {
   accountProcessMemory,
   readSmapsRollups,
@@ -440,9 +443,7 @@ export class TelemetryService {
         .catch(() => {}),
       this.debuggerCoordinator
         .sendCommand(wc, 'Network.enable', {
-          maxTotalBufferSize: 1,
-          maxResourceBufferSize: 1,
-          maxPostDataSize: 1,
+          ...NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS,
         })
         .catch(() => {}),
       this.debuggerCoordinator.sendCommand(wc, 'Log.enable').catch(() => {}),

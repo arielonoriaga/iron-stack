@@ -704,9 +704,11 @@ export const tests: E2ETestCase[] = [
         assert.ok(Number.isFinite(metrics.totalMemoryMb) && metrics.totalMemoryMb > 0);
 
         const telemetrySrc = readAppFile('src/main/telemetry.ts');
-        assert.ok(telemetrySrc.includes('maxTotalBufferSize: 1'));
-        assert.ok(telemetrySrc.includes('maxResourceBufferSize: 1'));
-        assert.ok(telemetrySrc.includes('maxPostDataSize: 1'));
+        const coordinatorSrc = readAppFile('src/main/debugger-coordinator.ts');
+        assert.ok(telemetrySrc.includes('NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS'));
+        assert.ok(coordinatorSrc.includes('maxTotalBufferSize: 1'));
+        assert.ok(coordinatorSrc.includes('maxResourceBufferSize: 1'));
+        assert.ok(coordinatorSrc.includes('maxPostDataSize: MAX_BODY_BYTES'));
       } finally {
         await session.close();
       }

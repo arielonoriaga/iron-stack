@@ -48,6 +48,7 @@ const BROWSER_OPEN_ALLOWED_KEYS = new Set([
 ]);
 const VIEWPORT_SIZE_ALLOWED_KEYS = new Set(['width', 'height', 'dpr']);
 const BROWSER_METRICS_ALLOWED_KEYS = new Set(['tab_id']);
+const BROWSER_EFFECTS_ALLOWED_KEYS = new Set(['tab_id', 'reset', 'limit']);
 const BROWSER_CLOSE_TAB_ALLOWED_KEYS = new Set(['tab_id', 'session', 'all']);
 
 function assertAllowedKeys(
@@ -771,6 +772,9 @@ export class ControlSocketServer {
         };
       }
 
+      case 'browser_effects':
+        return this.browserEffects(params);
+
       case 'browser_incidents': {
         const tabId =
           typeof params.tab_id === 'string'
@@ -1207,6 +1211,28 @@ export class ControlSocketServer {
       default:
         throw new Error(`unknown RPC method: ${method}`);
     }
+  }
+
+  private browserEffects(params: Record<string, unknown>): unknown {
+    assertAllowedKeys(params, BROWSER_EFFECTS_ALLOWED_KEYS, 'browser_effects');
+    if (params.reset !== undefined && typeof params.reset !== 'boolean') {
+      throw new Error('reset must be a boolean');
+    }
+    if (params.limit !== undefined && typeof params.limit !== 'number') {
+      throw new Error('limit must be a number');
+    }
+    const tabId =
+      typeof params.tab_id === 'string' && params.tab_id.trim().length > 0
+        ? params.tab_id.trim()
+        : this.tabManager.getActiveTab()?.id;
+    if (!tabId) {
+      throw new Error('no tab to report effects for');
+    }
+    const result = this.tabManager.effectLedger.query(tabId, params.limit);
+    if (params.reset === true) {
+      this.tabManager.effectLedger.resetTab(tabId);
+    }
+    return { ...result, reset: params.reset === true };
   }
 
   close(): void {

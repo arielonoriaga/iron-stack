@@ -19,7 +19,11 @@ import {
   shouldSkipResponseBodyFetch,
   type HeaderMapInput,
 } from '../shared/request-dedup-core';
-import type { DebuggerParticipantHooks, DebuggerTarget } from './debugger-coordinator';
+import {
+  NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS,
+  type DebuggerParticipantHooks,
+  type DebuggerTarget,
+} from './debugger-coordinator';
 
 export const MUTATION_TTL_MS = 2500;
 export const INFLIGHT_WAIT_TIMEOUT_MS = 8000;
@@ -111,6 +115,8 @@ const SYSTEM_SLOT_CLOCK: SlotClock = {
 export interface RequestDedupOptions<T extends DebuggerTarget = WebContents> {
   resolveViewportContext: (wcId: number) => DedupViewportContext<T> | null;
   onDedupIncrement?: (wcId: number, countDelta: number) => void;
+  onReplayFulfilled?: (wcId: number, networkRequestId: string, dedupIdentityKey: string) => void;
+  onViewportActivation?: (wc: T, enabled: boolean) => void;
   clock?: SlotClock;
   ttlMs?: number;
   inflightWaitTimeoutMs?: number;
@@ -293,6 +299,25 @@ function decompressResponseBody(
   return null;
 }
 
+const toleratePageDomainMissingOnMinimalTargets = (): undefined => undefined;
+const laterResolveMainFrameFromContextOrFrameNavigated = (): undefined => undefined;
+const tolerateTransientNetworkEnableSinceTelemetryAlsoEnablesIt = (): undefined => undefined;
+
+function remapReplayBodyOrKeepPrimaryBytes(
+  buffered: BufferedResponse,
+  primaryVolatileValues: Record<string, string>,
+  followerVolatileValues: Record<string, string>,
+): string {
+  if (!buffered.isJson || buffered.bodyBase64.length === 0) return buffered.bodyBase64;
+  try {
+    const decoded = Buffer.from(buffered.bodyBase64, 'base64').toString('utf8');
+    const remapped = remapJsonCorrelationValues(decoded, primaryVolatileValues, followerVolatileValues);
+    return remapped === decoded ? buffered.bodyBase64 : Buffer.from(remapped, 'utf8').toString('base64');
+  } catch {
+    return buffered.bodyBase64;
+  }
+}
+
 export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   private readonly enabledWcIds = new Set<number>();
   private readonly fetchEnabledWcIds = new Set<number>();
@@ -412,6 +437,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     if (!wc || wc.isDestroyed()) return;
     const wcId = wc.id;
     this.desiredEnabledByWcId.set(wcId, enabled);
+    this.options.onViewportActivation?.(wc, enabled);
 
     if (!enabled) {
       this.enabledWcIds.delete(wcId);
@@ -491,41 +517,29 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       return;
     }
 
-    try {
-      await this.coordinator.sendCommand(wc, 'Page.enable');
-    } catch {
-      // Ignore if Page domain is unsupported by a minimal target mock.
+    await this.coordinator.sendCommand(wc, 'Page.enable').catch(toleratePageDomainMissingOnMinimalTargets);
+
+    if (wc.isDestroyed() || this.desiredEnabledByWcId.get(wc.id) !== true) {
+      return;
+    }
+
+    const tree = await this.coordinator
+      .sendCommand<{ frameTree?: { frame?: { id?: string } } }>(wc, 'Page.getFrameTree')
+      .catch(laterResolveMainFrameFromContextOrFrameNavigated);
+    const mainId = tree?.frameTree?.frame?.id;
+    if (typeof mainId === 'string' && mainId.length > 0) {
+      this.mainFrameIdByWcId.set(wc.id, mainId);
     }
 
     if (wc.isDestroyed() || this.desiredEnabledByWcId.get(wc.id) !== true) {
       return;
     }
 
-    try {
-      const tree = await this.coordinator.sendCommand<{
-        frameTree?: { frame?: { id?: string } };
-      }>(wc, 'Page.getFrameTree');
-      const mainId = tree?.frameTree?.frame?.id;
-      if (typeof mainId === 'string' && mainId.length > 0) {
-        this.mainFrameIdByWcId.set(wc.id, mainId);
-      }
-    } catch {
-      // Fall back to ctx.getMainFrameId or Page.frameNavigated if provided.
-    }
-
-    if (wc.isDestroyed() || this.desiredEnabledByWcId.get(wc.id) !== true) {
-      return;
-    }
-
-    try {
-      await this.coordinator.sendCommand(wc, 'Network.enable', {
-        maxTotalBufferSize: 1,
-        maxResourceBufferSize: 1,
-        maxPostDataSize: 1,
-      });
-    } catch {
-      // Ignore transient Network.enable errors; TelemetryService may also manage it.
-    }
+    await this.coordinator
+      .sendCommand(wc, 'Network.enable', {
+        ...NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS,
+      })
+      .catch(tolerateTransientNetworkEnableSinceTelemetryAlsoEnablesIt);
 
     if (wc.isDestroyed() || this.desiredEnabledByWcId.get(wc.id) !== true) {
       return;
@@ -872,21 +886,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     }
 
     if (matched) {
-      // Synchronously claim the matched slot (consume-once) before any await.
-      matched.consumed = true;
-      if (queue) {
-        const idx = queue.indexOf(matched);
-        if (idx !== -1) {
-          queue.splice(idx, 1);
-        }
-        if (queue.length === 0) {
-          this.slotsByKey.delete(cacheKey);
-        }
-      }
-      const wasAlreadyResolved = matched.resolved;
-      if (wasAlreadyResolved) {
-        this.removeSlot(matched);
-      }
+      const wasAlreadyResolved = this.claimSlotOnceBeforeAnyAwait(matched, queue, cacheKey);
 
       let waitTimer: ReturnType<typeof setTimeout> | null = null;
       const buffered = wasAlreadyResolved
@@ -900,43 +900,12 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
             if (waitTimer) clearTimeout(waitTimer);
           });
 
-      // Post-await validation: re-check activation, tab identity, enabled state, and origin parity.
-      const postCtx = this.options.resolveViewportContext(wc.id);
-      const postOriginA = postCtx ? parseAuthoritativeHttpOrigin(postCtx.getOrigin(wc)) : null;
-      const postOriginB =
-        postCtx && postCtx.pairedWc && !postCtx.pairedWc.isDestroyed()
-          ? parseAuthoritativeHttpOrigin(postCtx.getOrigin(postCtx.pairedWc))
-          : null;
-
-      if (
-        buffered &&
-        buffered.ok &&
-        !wc.isDestroyed() &&
-        this.coordinator.isAttached(wc) &&
-        this.enabledWcIds.has(wc.id) &&
-        postCtx !== null &&
-        postCtx.active === true &&
-        postCtx.tabId === ctx.tabId &&
-        postOriginA !== null &&
-        postOriginA === matched.initiatorOrigin &&
-        postOriginA === postOriginB
-      ) {
-        let bodyBase64 = buffered.bodyBase64;
-        if (buffered.isJson && bodyBase64.length > 0) {
-          try {
-            const decoded = Buffer.from(bodyBase64, 'base64').toString('utf8');
-            const remapped = remapJsonCorrelationValues(
-              decoded,
-              matched.volatileValues,
-              normalized.volatileValues,
-            );
-            if (remapped !== decoded) {
-              bodyBase64 = Buffer.from(remapped, 'utf8').toString('base64');
-            }
-          } catch {
-            // Fall back to exact primary bytes.
-          }
-        }
+      if (buffered && buffered.ok && this.isReplayStillValidAfterWait(wc, ctx.tabId, matched)) {
+        const bodyBase64 = remapReplayBodyOrKeepPrimaryBytes(
+          buffered,
+          matched.volatileValues,
+          normalized.volatileValues,
+        );
 
         const fulfillParams: Record<string, unknown> = {
           requestId,
@@ -947,14 +916,15 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
           fulfillParams.body = bodyBase64;
         }
 
-        try {
-          await this.sendFetchCommand(wc, 'Fetch.fulfillRequest', fulfillParams);
+        const fulfilled = await this.sendFetchCommand(wc, 'Fetch.fulfillRequest', fulfillParams).then(
+          () => true,
+          () => false,
+        );
+        if (fulfilled) {
           const nextCount = (this.dedupCountByTab.get(ctx.tabId) ?? 0) + 1;
           this.dedupCountByTab.set(ctx.tabId, nextCount);
-          this.options.onDedupIncrement?.(wc.id, 1);
+          this.notifyReplayObserversIsolated(wc.id, networkId, normalized.key);
           return;
-        } catch {
-          // Fail open to real network if fulfillRequest fails.
         }
       }
 
@@ -962,8 +932,8 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       return;
     }
 
-    // Primary: enforce per-key queue cap (fail open if >= MAX_QUEUED_PER_KEY).
-    if (queue && queue.length >= MAX_QUEUED_PER_KEY) {
+    const perKeyQueueFullSoFailOpen = queue !== undefined && queue.length >= MAX_QUEUED_PER_KEY;
+    if (perKeyQueueFullSoFailOpen) {
       await this.safeContinueRequest(wc, requestId);
       return;
     }
@@ -1014,6 +984,62 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     this.inFlightByNetworkKey.set(networkKey, slot);
 
     await this.safeContinueRequest(wc, requestId);
+  }
+
+  private notifyReplayObserversIsolated(wcId: number, networkId: string, dedupIdentityKey: string): void {
+    const observers = [
+      () => this.options.onDedupIncrement?.(wcId, 1),
+      () => this.options.onReplayFulfilled?.(wcId, networkId, dedupIdentityKey),
+    ];
+    for (const notify of observers) {
+      try {
+        notify();
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  private claimSlotOnceBeforeAnyAwait(
+    matched: DedupSlot,
+    queue: DedupSlot[] | undefined,
+    cacheKey: string,
+  ): boolean {
+    matched.consumed = true;
+    if (queue) {
+      const idx = queue.indexOf(matched);
+      if (idx !== -1) {
+        queue.splice(idx, 1);
+      }
+      if (queue.length === 0) {
+        this.slotsByKey.delete(cacheKey);
+      }
+    }
+    const wasAlreadyResolved = matched.resolved;
+    if (wasAlreadyResolved) {
+      this.removeSlot(matched);
+    }
+    return wasAlreadyResolved;
+  }
+
+  private isReplayStillValidAfterWait(wc: T, tabId: string, matched: DedupSlot): boolean {
+    const postCtx = this.options.resolveViewportContext(wc.id);
+    const postOriginA = postCtx ? parseAuthoritativeHttpOrigin(postCtx.getOrigin(wc)) : null;
+    const postOriginB =
+      postCtx && postCtx.pairedWc && !postCtx.pairedWc.isDestroyed()
+        ? parseAuthoritativeHttpOrigin(postCtx.getOrigin(postCtx.pairedWc))
+        : null;
+    return (
+      !wc.isDestroyed() &&
+      this.coordinator.isAttached(wc) &&
+      this.enabledWcIds.has(wc.id) &&
+      postCtx !== null &&
+      postCtx.active === true &&
+      postCtx.tabId === tabId &&
+      postOriginA !== null &&
+      postOriginA === matched.initiatorOrigin &&
+      postOriginA === postOriginB
+    );
   }
 
   private async handleResponseStage(

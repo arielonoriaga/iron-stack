@@ -489,7 +489,7 @@ describe('DebuggerCoordinator', () => {
 });
 
 describe('TelemetryService R1', () => {
-  test('uses 2000ms active / 5000ms blur / paused timers, Network.enable {1,1,1} caps, ring buffers, and raf TTL', async () => {
+  test('uses 2000ms active / 5000ms blur / paused timers, Network.enable response-buffer caps of 1 with request bodies up to the dedup limit, ring buffers, and raf TTL', async () => {
     let nowMs = 10_000;
     const coord = new DebuggerCoordinator();
     const wc = new FakeWebContents();
@@ -524,7 +524,7 @@ describe('TelemetryService R1', () => {
       expect(netEnable?.params).toEqual({
         maxTotalBufferSize: 1,
         maxResourceBufferSize: 1,
-        maxPostDataSize: 1,
+        maxPostDataSize: 256 * 1024,
       });
 
       // Console & network ring buffers work without DevTools

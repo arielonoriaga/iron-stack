@@ -1,15 +1,30 @@
+import { MAX_BODY_BYTES } from '../shared/request-dedup-core';
+
 export interface DebuggerLike {
   isAttached(): boolean;
   attach(protocolVersion?: string): void;
   detach(): void;
-  sendCommand(method: string, commandParams?: Record<string, unknown>): Promise<unknown>;
+  sendCommand(
+    method: string,
+    commandParams?: Record<string, unknown>,
+    sessionId?: string,
+  ): Promise<unknown>;
   on(event: 'detach', listener: (event: unknown, reason: string) => void): unknown;
-  on(event: 'message', listener: (event: unknown, method: string, params: unknown) => void): unknown;
+  on(
+    event: 'message',
+    listener: (event: unknown, method: string, params: unknown, sessionId?: string) => void,
+  ): unknown;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   off?(event: 'detach' | 'message', listener: (...args: any[]) => void): unknown;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   removeListener?(event: 'detach' | 'message', listener: (...args: any[]) => void): unknown;
 }
+
+export const NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS = Object.freeze({
+  maxTotalBufferSize: 1,
+  maxResourceBufferSize: 1,
+  maxPostDataSize: MAX_BODY_BYTES,
+});
 
 export interface DebuggerTarget {
   readonly id: number;
@@ -22,7 +37,25 @@ export interface DebuggerParticipantHooks {
   onDetach?: (reason: string) => void;
   onReattach?: () => Promise<void> | void;
   onMessage?: (method: string, params: unknown) => void;
+  onChildSessionMessage?: (method: string, params: unknown, sessionId: string) => void;
   onDestroyed?: () => void;
+}
+
+function notifyEachIsolatingFailures(
+  participants: Iterable<DebuggerParticipantHooks>,
+  notify: (participant: DebuggerParticipantHooks) => void,
+): void {
+  for (const participant of Array.from(participants)) {
+    try {
+      notify(participant);
+    } catch {
+      continue;
+    }
+  }
+}
+
+function yieldOutOfElectronDebuggerMicrotaskScope(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 interface WcEntry {
@@ -33,7 +66,7 @@ interface WcEntry {
   disposing: boolean;
   reattachInFlight: Promise<boolean> | null;
   onDetachListener: (_event: unknown, reason: string) => void;
-  onMessageListener: (_event: unknown, method: string, params: unknown) => void;
+  onMessageListener: (_event: unknown, method: string, params: unknown, sessionId?: string) => void;
   onDestroyedListener: () => void;
 }
 
@@ -58,24 +91,16 @@ export class DebuggerCoordinator {
         if (entry.disposing) return;
         entry.detachEpoch += 1;
         entry.needsRestore = true;
-        const snapshot = Array.from(entry.participants.values());
-        for (const p of snapshot) {
-          try {
-            p.onDetach?.(reason);
-          } catch {
-            // Isolate participant failures so all participants are notified.
-          }
-        }
+        notifyEachIsolatingFailures(entry.participants.values(), (p) => p.onDetach?.(reason));
       },
-      onMessageListener: (_event, method, params) => {
-        const snapshot = Array.from(entry.participants.values());
-        for (const p of snapshot) {
-          try {
-            p.onMessage?.(method, params);
-          } catch {
-            // Isolate participant failures so telemetry/dedup/mux stay healthy.
-          }
+      onMessageListener: (_event, method, params, sessionId) => {
+        if (sessionId) {
+          notifyEachIsolatingFailures(entry.participants.values(), (p) =>
+            p.onChildSessionMessage?.(method, params, sessionId),
+          );
+          return;
         }
+        notifyEachIsolatingFailures(entry.participants.values(), (p) => p.onMessage?.(method, params));
       },
       onDestroyedListener: () => {
         this.cleanupEntry(wc.id, true);
@@ -184,6 +209,7 @@ export class DebuggerCoordinator {
     wc: DebuggerTarget,
     method: string,
     params?: Record<string, unknown>,
+    sessionId?: string,
   ): Promise<T> {
     if (wc.isDestroyed()) {
       throw new Error(`Cannot send CDP command ${method}: WebContents destroyed`);
@@ -199,12 +225,12 @@ export class DebuggerCoordinator {
     );
     let result: T;
     try {
-      result = (await wc.debugger.sendCommand(method, params)) as T;
+      result = (await (sessionId
+        ? wc.debugger.sendCommand(method, params, sessionId)
+        : wc.debugger.sendCommand(method, params))) as T;
     } catch (err) {
       if (isElectronRuntime) {
-        // Yield out of Electron's C++ WebContentsDebugger::DispatchProtocolMessage V8 MicrotasksScope
-        // before any caller issues a follow-up sendCommand/detach that could mutate pending_requests_.
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await yieldOutOfElectronDebuggerMicrotaskScope();
       }
       const entry = this.entries.get(wc.id);
       if (entry && !wc.isDestroyed() && !this.isAttached(wc)) {
@@ -215,8 +241,7 @@ export class DebuggerCoordinator {
       throw new Error(`CDP command ${method} failed: ${msg}`);
     }
     if (isElectronRuntime) {
-      // Break synchronous Promise microtask re-entrancy into WebContentsDebugger::pending_requests_.
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await yieldOutOfElectronDebuggerMicrotaskScope();
     }
     return result;
   }
