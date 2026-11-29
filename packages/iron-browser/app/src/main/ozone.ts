@@ -3,6 +3,7 @@ export interface OzoneSwitchConfig {
   hasDisplayEnv: boolean;
   isHeadlessOzone: boolean;
   hasOverrideScreenSize: boolean;
+  hardwareGpuRequested: boolean;
   switches: Array<[string, string?]>;
 }
 
@@ -20,6 +21,10 @@ export function extractOzonePlatformArg(argv: readonly string[]): string | null 
   return null;
 }
 
+export function isHardwareGpuRequested(argv: readonly string[], env: NodeJS.ProcessEnv): boolean {
+  return argv.includes('--gpu') || env.IRON_BROWSER_GPU === '1';
+}
+
 export function resolveOzoneSwitchConfig(
   argv: readonly string[],
   env: NodeJS.ProcessEnv,
@@ -30,6 +35,7 @@ export function resolveOzoneSwitchConfig(
   const isHeadlessOzone =
     explicitOzonePlatform === 'headless' || (!explicitOzonePlatform && !hasDisplayEnv);
   const hasOverrideScreenSize = argv.some((a) => a.startsWith('--ozone-override-screen-size'));
+  const hardwareGpuRequested = isHardwareGpuRequested(argv, env);
 
   const switches: Array<[string, string?]> = [];
   if (isHeadlessOzone) {
@@ -40,6 +46,10 @@ export function resolveOzoneSwitchConfig(
       switches.push(['ozone-override-screen-size', '1480,920']);
     }
     switches.push(['enable-features', 'UseOzonePlatform']);
+    if (hardwareGpuRequested) {
+      switches.push(['use-angle', 'vulkan']);
+      switches.push(['ignore-gpu-blocklist']);
+    }
   } else {
     if (!explicitOzonePlatform) {
       switches.push(['ozone-platform-hint', 'auto']);
@@ -58,6 +68,7 @@ export function resolveOzoneSwitchConfig(
     hasDisplayEnv,
     isHeadlessOzone,
     hasOverrideScreenSize,
+    hardwareGpuRequested,
     switches,
   };
 }
