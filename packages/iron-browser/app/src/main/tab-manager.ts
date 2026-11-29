@@ -9,6 +9,7 @@ import {
   type Session,
   type WebContents,
 } from 'electron';
+import { captureViewport, clipUsesDevtools, viewportWebPreferences } from './offscreen-capture';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { StructuredLogger } from './diagnostics';
@@ -182,6 +183,7 @@ export interface CreateTabOptions {
 }
 
 export interface TabManagerOptions {
+  offscreenViewports?: boolean;
   autoSleepAfterMs?: number;
   autoSleepCheckMs?: number;
   inspectTimeoutMs?: number;
@@ -308,6 +310,7 @@ export class TabManager implements MirrorViewportLookup {
   private readonly autoSleepAfterMs: number;
   private readonly autoSleepCheckMs: number;
   private readonly inspectTimeoutMs: number;
+  private readonly offscreenViewports: boolean;
   private readonly logger: StructuredLogger | null;
   private readonly rendererHealthByWcId = new Map<
     number,
@@ -343,6 +346,7 @@ export class TabManager implements MirrorViewportLookup {
     this.autoSleepAfterMs = opts.autoSleepAfterMs ?? DEFAULT_AUTO_SLEEP_AFTER_MS;
     this.autoSleepCheckMs = opts.autoSleepCheckMs ?? DEFAULT_AUTO_SLEEP_CHECK_MS;
     this.inspectTimeoutMs = opts.inspectTimeoutMs ?? DEFAULT_INSPECT_TIMEOUT_MS;
+    this.offscreenViewports = Boolean(opts.offscreenViewports);
     this.logger = opts.logger ?? null;
 
     this.tabEventBus = new TabEventBus();
@@ -776,14 +780,11 @@ export class TabManager implements MirrorViewportLookup {
     const partition = this.getViewportPartition(tabId, role, sessionMode);
 
     const view = new WebContentsView({
-      webPreferences: {
+      webPreferences: viewportWebPreferences({
         preload: this.mirrorPreloadPath,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        backgroundThrottling: false,
-        ...(partition ? { partition } : {}),
-      },
+        partition,
+        offscreen: this.offscreenViewports,
+      }),
     });
 
     const wc = view.webContents;
@@ -4261,7 +4262,7 @@ export class TabManager implements MirrorViewportLookup {
           const useCdpPrimary =
             !isDeadlineExpired() &&
             this.debuggerCoordinator.isAttached(wc) &&
-            (isWinVisible || Boolean(opts.exactSize) || Boolean(validatedClip));
+            (isWinVisible || Boolean(opts.exactSize) || clipUsesDevtools(Boolean(validatedClip), this.offscreenViewports));
 
           if (useCdpPrimary) {
             let cdpTimer: ReturnType<typeof setTimeout> | null = null;
@@ -4352,7 +4353,7 @@ export class TabManager implements MirrorViewportLookup {
               const capTimeoutMs = remMs(timeoutCapMs);
               try {
                 const capRes = await Promise.race([
-                  (rectArg ? wc.capturePage(rectArg) : wc.capturePage()).then((image) => ({
+                  captureViewport(wc, rectArg, this.offscreenViewports).then((image) => ({
                     timedOut: false as const,
                     image,
                   })),

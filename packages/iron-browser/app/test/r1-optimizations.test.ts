@@ -326,6 +326,7 @@ const { DebuggerCoordinator } = await import('../src/main/debugger-coordinator')
 const { TelemetryService, ACTIVE_POLL_INTERVAL_MS, BLUR_POLL_INTERVAL_MS } = await import(
   '../src/main/telemetry'
 );
+const { viewportWebPreferences, cropRectForImage } = await import('../src/main/offscreen-capture');
 const { TabManager, computeEffectiveDpr, sanitizeMenuLabel } = await import(
   '../src/main/tab-manager'
 );
@@ -1513,5 +1514,25 @@ describe('M1 Iteration 4 Challenger 3 Regression Tests', () => {
     } finally {
       mgr.dispose();
     }
+  });
+});
+
+describe('hidden-mode viewports render offscreen so frames, traces and screenshots work', () => {
+  test('offscreen is set only when the window is never shown', () => {
+    const hidden = viewportWebPreferences({ preload: '/p.js', partition: 'persist:a', offscreen: true });
+    expect(hidden.offscreen).toBe(true);
+    expect(hidden.partition).toBe('persist:a');
+    expect(hidden.backgroundThrottling).toBe(false);
+    const shown = viewportWebPreferences({ preload: '/p.js', partition: null, offscreen: false });
+    expect('offscreen' in shown).toBe(false);
+    expect('partition' in shown).toBe(false);
+  });
+});
+
+describe('clipped screenshots of offscreen viewports', () => {
+  test('the CSS clip is scaled to image pixels and kept inside the image', () => {
+    expect(cropRectForImage({ x: 690, y: 0, width: 590, height: 720 }, { width: 1280, height: 720 }, { width: 1280, height: 720 })).toEqual({ x: 690, y: 0, width: 590, height: 720 });
+    expect(cropRectForImage({ x: 100, y: 50, width: 200, height: 100 }, { width: 2560, height: 1440 }, { width: 1280, height: 720 })).toEqual({ x: 200, y: 100, width: 400, height: 200 });
+    expect(cropRectForImage({ x: 1200, y: 700, width: 500, height: 500 }, { width: 1280, height: 720 }, { width: 1280, height: 720 })).toEqual({ x: 1200, y: 700, width: 80, height: 20 });
   });
 });

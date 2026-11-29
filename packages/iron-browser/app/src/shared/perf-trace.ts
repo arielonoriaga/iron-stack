@@ -20,6 +20,8 @@ export interface FrameWindowSummary {
   maxFrameMs: number;
   jankCount: number;
   frameDurationsMs: number[];
+  coverage: number;
+  renderStalled: boolean;
 }
 
 export interface MarkPhaseBreakdown {
@@ -51,6 +53,9 @@ export interface GpuTelemetrySeparation {
 export const MAX_TRACE_FRAMES = 1800;
 export const MAX_TRACE_MARKS = 256;
 export const MAX_TRACE_DURATION_MS = 30_000;
+const STALL_MIN_WINDOW_MS = 1000;
+const STALL_COVERAGE = 0.5;
+const MAX_FPS = 240;
 
 function round1(n: number): number {
   return Math.round(n * 10) / 10;
@@ -75,6 +80,8 @@ export function summarizeFrameWindow(
       maxFrameMs: 0,
       jankCount: 0,
       frameDurationsMs: [],
+      coverage: 0,
+      renderStalled: windowDurationMs >= STALL_MIN_WINDOW_MS,
     };
   }
 
@@ -85,11 +92,13 @@ export function summarizeFrameWindow(
   const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? 0;
   const max = sorted[sorted.length - 1] ?? 0;
   const jankCount = valid.filter((dt) => dt > 20).length;
-  const fps = Math.min(240, round1(1000 / Math.max(avg, 1)));
+  const window = windowDurationMs > 0 ? windowDurationMs : sum;
+  const coverage = Math.min(1, sum / Math.max(window, 1));
+  const fps = Math.min(MAX_FPS, round1((valid.length * 1000) / Math.max(window, 1)));
 
   return {
     frameCount: valid.length,
-    windowDurationMs: round1(windowDurationMs > 0 ? windowDurationMs : sum),
+    windowDurationMs: round1(window),
     fps,
     avgFrameMs: round1(avg),
     p50FrameMs: round1(p50),
@@ -97,6 +106,8 @@ export function summarizeFrameWindow(
     maxFrameMs: round1(max),
     jankCount,
     frameDurationsMs: valid.slice(-120).map(round1),
+    coverage: Math.round(coverage * 100) / 100,
+    renderStalled: window >= STALL_MIN_WINDOW_MS && coverage < STALL_COVERAGE,
   };
 }
 

@@ -627,7 +627,7 @@ async function createMainWindow(): Promise<void> {
           prevSeen = fs.readFileSync(markerPath, 'utf8').trim();
         }
       } catch {
-        // Ignore read error.
+        prevSeen = '';
       }
       const dumpKey = `${latestDump.path}|${latestDump.mtimeMs}`;
       if (prevSeen !== dumpKey) {
@@ -641,13 +641,13 @@ async function createMainWindow(): Promise<void> {
           if (!fs.existsSync(markerPath) || !fs.lstatSync(markerPath).isSymbolicLink()) {
             fs.writeFileSync(markerPath, dumpKey, { mode: 0o600 });
           }
-        } catch {
-          // Ignore marker write error.
+        } catch (markerErr) {
+          diagLogger?.warn('lifecycle.crash_marker_write_failed', { error: String(markerErr) });
         }
       }
     }
-  } catch {
-    // Ignore post-mortem dump check failure.
+  } catch (scanErr) {
+    diagLogger?.warn('lifecycle.crash_dump_scan_failed', { error: String(scanErr) });
   }
   process.stderr.write(
     `IronBrowser diagnostics: log=${diagLogger?.logPath ?? 'disabled'} crashDumps=${crashDumpsDir}\n`,
@@ -681,6 +681,7 @@ async function createMainWindow(): Promise<void> {
   const expectedRendererUrl = pathToFileURL(rendererHtmlPath).toString();
 
   const iconPath = path.join(app.getAppPath(), '..', 'packaging', 'iron-browser.png');
+  const hiddenWindow = isSmoke || isHeadlessOzone;
   const win = new BrowserWindow({
     width: savedWin?.width ?? 1480,
     height: savedWin?.height ?? 920,
@@ -689,7 +690,7 @@ async function createMainWindow(): Promise<void> {
       : {}),
     minWidth: 760,
     minHeight: 520,
-    show: !isSmoke && !isHeadlessOzone,
+    show: !hiddenWindow,
     title: 'IronBrowser',
     icon: iconPath,
     backgroundColor: savedSession?.theme === 'light' ? '#f5f7fb' : '#060b13',
@@ -699,7 +700,7 @@ async function createMainWindow(): Promise<void> {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      ...(isSmoke || isHeadlessOzone ? { offscreen: true } : {}),
+      ...(hiddenWindow ? { offscreen: true } : {}),
     },
   });
   mainWindow = win;
@@ -744,7 +745,6 @@ async function createMainWindow(): Promise<void> {
     });
   });
 
-  // Lock main shell window against external navigation or popup windows.
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (ev, targetUrl) => {
     if (targetUrl !== expectedRendererUrl) {
@@ -760,6 +760,7 @@ async function createMainWindow(): Promise<void> {
 
   const mgr = new TabManager(win, mirrorPreloadPath, handleGlobalShortcut, scheduleSessionSave, {
     logger: diagLogger,
+    offscreenViewports: hiddenWindow,
   });
   tabManager = mgr;
   const plannedSocketPath = resolveControlSocketPath();

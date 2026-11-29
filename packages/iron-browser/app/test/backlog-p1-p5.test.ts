@@ -313,6 +313,25 @@ describe('P3 — Cross-Pane Diagnostic Incident Grouping', () => {
   });
 });
 
+describe('Trace summary honesty when the compositor stops presenting frames', () => {
+  test('a 10 s window with only 3 frames reports its real rate and a stall, not the gap between those frames', () => {
+    const frames = [
+      { tMs: 19.9, dtMs: 19.9 },
+      { tMs: 32.2, dtMs: 12.3 },
+      { tMs: 32.5, dtMs: 0.3 },
+    ];
+    const summary = summarizeFrameWindow(frames, 10_302);
+    expect(summary.fps).toBeLessThan(1);
+    expect(summary.coverage).toBeLessThan(0.01);
+    expect(summary.renderStalled).toBe(true);
+  });
+
+  test('an empty long window is a stall; a short empty window is not judged', () => {
+    expect(summarizeFrameWindow([], 5000).renderStalled).toBe(true);
+    expect(summarizeFrameWindow([], 200).renderStalled).toBe(false);
+  });
+});
+
 describe('P5 — Performance Trace Mark Segmentation & GPU Metric Separation', () => {
   test('segments frame samples into before/during/after around biome_crossing marks and labels GPU CPU separately from GPU execution time', () => {
     const frames: Array<{ tMs: number; dtMs: number }> = [];
@@ -332,6 +351,8 @@ describe('P5 — Performance Trace Mark Segmentation & GPU Metric Separation', (
     const overall = summarizeFrameWindow(frames, 2000);
     expect(overall.frameCount).toBe(frames.length);
     expect(overall.jankCount).toBeGreaterThan(5);
+    expect(overall.fps).toBeCloseTo((frames.length * 1000) / 2000, 0);
+    expect(overall.renderStalled).toBe(false);
 
     const windows = segmentFramesAroundMarks(
       frames,
