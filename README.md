@@ -22,7 +22,7 @@ Raw AI output enters noisy and brittle. Iron's local gates remember what was lea
 </p>
 
 <p align="center">
-  <a href="https://mcprush.com/to/iron-suite-zero-cloud-sqlite-fts5-memory-hub-mcp?ref=badge"><img src="https://mcprush.com/badge/iron-suite-zero-cloud-sqlite-fts5-memory-hub-mcp/card.svg" alt="Iron Stack — Zero-Cloud SQLite FTS5 Memory Hub MCP server" /></a>
+  <a href="https://mcprush.com/to/iron-stack-iron-memory-zero-cloud-sqlite-fts5-mcp?ref=badge"><img src="https://mcprush.com/badge/iron-stack-iron-memory-zero-cloud-sqlite-fts5-mcp/card.svg" alt="Iron Stack — Zero-Cloud SQLite FTS5 Memory Hub MCP server" /></a>
 </p>
 
 <p align="center">
