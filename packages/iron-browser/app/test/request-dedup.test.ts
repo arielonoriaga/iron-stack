@@ -13,7 +13,38 @@ import {
   MAX_TOTAL_SLOTS,
   RequestDedupMiddleware,
   type DedupViewportContext,
+  type SlotClock,
+  type SlotTimer,
 } from '../src/main/request-dedup';
+
+class ManualSlotClock implements SlotClock {
+  private current = 1_000_000;
+  private readonly pending = new Map<number, { at: number; fn: () => void }>();
+  private nextId = 1;
+
+  now(): number {
+    return this.current;
+  }
+
+  schedule(fn: () => void, ms: number): SlotTimer {
+    const id = this.nextId++;
+    this.pending.set(id, { at: this.current + ms, fn });
+    return id;
+  }
+
+  cancel(timer: SlotTimer): void {
+    this.pending.delete(timer as number);
+  }
+
+  advance(ms: number): void {
+    this.current += ms;
+    const due = [...this.pending.entries()].filter(([, t]) => t.at <= this.current).sort((a, b) => a[1].at - b[1].at);
+    for (const [id, timer] of due) {
+      this.pending.delete(id);
+      timer.fn();
+    }
+  }
+}
 import {
   buildDedupCacheKey,
   canonicalizeDiscriminatingHeaders,
@@ -754,6 +785,7 @@ describe('R2 RequestDedupMiddleware Mock-CDP Integration (src/main/request-dedup
   });
 
   function setupPairedRig(opts?: {
+    clock?: SlotClock;
     ttlMs?: number;
     inflightWaitTimeoutMs?: number;
     bodyFetchTimeoutMs?: number;
@@ -789,6 +821,7 @@ describe('R2 RequestDedupMiddleware Mock-CDP Integration (src/main/request-dedup
     const dedup = new RequestDedupMiddleware<FakeWebContents>(coordinator, {
       resolveViewportContext: (wcId) => contexts.get(wcId) ?? null,
       onDedupIncrement: (wcId, delta) => increments.push({ wcId, delta }),
+      clock: opts?.clock,
       ttlMs: opts?.ttlMs,
       inflightWaitTimeoutMs: opts?.inflightWaitTimeoutMs,
       bodyFetchTimeoutMs: opts?.bodyFetchTimeoutMs,
@@ -1377,7 +1410,8 @@ describe('R2 RequestDedupMiddleware Mock-CDP Integration (src/main/request-dedup
   });
 
   test('M-07: enforces MAX_TOTAL_SLOTS (64) and MAX_TOTAL_BUFFERED_BYTES (16MB) with clean accounting', async () => {
-    const { portrait, landscape, dedup } = setupPairedRig({ ttlMs: 40 });
+    const clock = new ManualSlotClock();
+    const { portrait, landscape, dedup } = setupPairedRig({ ttlMs: 40, clock });
     await dedup.setViewportEnabled(portrait, true);
     await dedup.setViewportEnabled(landscape, true);
 
@@ -1428,8 +1462,9 @@ describe('R2 RequestDedupMiddleware Mock-CDP Integration (src/main/request-dedup
     }
     expect(dedup.getActiveSlotCount()).toBe(MAX_TOTAL_SLOTS);
 
-    // Wait for TTL expiry and verify everything drains to 0
-    await new Promise((r) => setTimeout(r, 80));
+    clock.advance(39);
+    expect(dedup.getActiveSlotCount()).toBe(MAX_TOTAL_SLOTS);
+    clock.advance(1);
     expect(dedup.getActiveSlotCount()).toBe(0);
     expect(dedup.getTotalBufferedBytes()).toBe(0);
   });

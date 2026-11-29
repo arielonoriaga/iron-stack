@@ -94,9 +94,24 @@ export interface DedupViewportContext<T extends DebuggerTarget = WebContents> {
   getMainFrameId?: (wc: T) => string | null;
 }
 
+export type SlotTimer = unknown;
+
+export interface SlotClock {
+  now(): number;
+  schedule(fn: () => void, ms: number): SlotTimer;
+  cancel(timer: SlotTimer): void;
+}
+
+const SYSTEM_SLOT_CLOCK: SlotClock = {
+  now: () => Date.now(),
+  schedule: (fn, ms) => setTimeout(fn, ms),
+  cancel: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+};
+
 export interface RequestDedupOptions<T extends DebuggerTarget = WebContents> {
   resolveViewportContext: (wcId: number) => DedupViewportContext<T> | null;
   onDedupIncrement?: (wcId: number, countDelta: number) => void;
+  clock?: SlotClock;
   ttlMs?: number;
   inflightWaitTimeoutMs?: number;
   bodyFetchTimeoutMs?: number;
@@ -125,7 +140,7 @@ interface DedupSlot {
   consumed: boolean;
   removed: boolean;
   bufferedBytes: number;
-  cleanupTimer: ReturnType<typeof setTimeout> | null;
+  cleanupTimer: SlotTimer | null;
   networkKey: string;
 }
 
@@ -294,6 +309,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   private readonly ttlMs: number;
   private readonly inflightWaitTimeoutMs: number;
   private readonly bodyFetchTimeoutMs: number;
+  private readonly clock: SlotClock;
 
   constructor(
     private readonly coordinator: DebuggerClient,
@@ -302,6 +318,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     this.ttlMs = options.ttlMs ?? MUTATION_TTL_MS;
     this.inflightWaitTimeoutMs = options.inflightWaitTimeoutMs ?? INFLIGHT_WAIT_TIMEOUT_MS;
     this.bodyFetchTimeoutMs = options.bodyFetchTimeoutMs ?? BODY_FETCH_TIMEOUT_MS;
+    this.clock = options.clock ?? SYSTEM_SLOT_CLOCK;
   }
 
   getTabDedupCount(tabId: string): number {
@@ -591,7 +608,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     if (slot.removed) return;
     slot.removed = true;
     if (slot.cleanupTimer) {
-      clearTimeout(slot.cleanupTimer);
+      this.clock.cancel(slot.cleanupTimer);
       slot.cleanupTimer = null;
     }
     this.allSlots.delete(slot);
@@ -654,7 +671,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     if (slot.resolved) return;
     slot.resolved = true;
     if (slot.cleanupTimer) {
-      clearTimeout(slot.cleanupTimer);
+      this.clock.cancel(slot.cleanupTimer);
       slot.cleanupTimer = null;
     }
     if (this.inFlightByNetworkKey.get(slot.networkKey) === slot) {
@@ -679,13 +696,13 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
 
     slot.bufferedBytes = bufferedBytes;
     this.totalBufferedBytes += bufferedBytes;
-    slot.expiresAt = Date.now() + this.ttlMs;
+    slot.expiresAt = this.clock.now() + this.ttlMs;
     slot.resolve(response);
 
     if (this.ttlMs <= 0) {
       this.removeSlot(slot);
     } else {
-      slot.cleanupTimer = setTimeout(() => {
+      slot.cleanupTimer = this.clock.schedule(() => {
         this.removeSlot(slot);
       }, this.ttlMs);
     }
@@ -834,7 +851,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       normalizedKey: normalized.key,
     });
 
-    const now = Date.now();
+    const now = this.clock.now();
     const queue = this.pruneExpiredInQueue(cacheKey, now);
     const pairedWcId = ctx.pairedWc.id;
 
@@ -982,7 +999,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       networkKey,
     };
 
-    slot.cleanupTimer = setTimeout(() => {
+    slot.cleanupTimer = this.clock.schedule(() => {
       this.finalizeSlot(slot, FAIL_RESPONSE, 0);
       this.removeSlot(slot);
     }, this.inflightWaitTimeoutMs);
