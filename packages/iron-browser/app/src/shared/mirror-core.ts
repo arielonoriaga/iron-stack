@@ -217,63 +217,6 @@ export function computeProportionalScroll(
   return Math.round(ratio * targetMaxScroll);
 }
 
-/**
- * Anti-echo loop guard: tracks active replay windows per target viewport so synthetic
- * events replayed into viewport B never bounce back to viewport A.
- */
-export class EchoLoopGuard {
-  private readonly activeUntil = new Map<ViewportRole, number>();
-  private readonly inFlightCounts = new Map<ViewportRole, number>();
-
-  constructor(
-    private readonly windowMs = 110,
-    private readonly clock: () => number = () => Date.now(),
-  ) {}
-
-  beginReplaying(targetViewport: ViewportRole): void {
-    this.inFlightCounts.set(targetViewport, (this.inFlightCounts.get(targetViewport) ?? 0) + 1);
-  }
-
-  endReplaying(targetViewport: ViewportRole, nowMs = this.clock()): void {
-    const cur = this.inFlightCounts.get(targetViewport) ?? 0;
-    if (cur <= 1) {
-      this.inFlightCounts.delete(targetViewport);
-    } else {
-      this.inFlightCounts.set(targetViewport, cur - 1);
-    }
-    this.markReplaying(targetViewport, nowMs);
-  }
-
-  markReplaying(targetViewport: ViewportRole, nowMs = this.clock()): void {
-    const until = nowMs + this.windowMs;
-    const prev = this.activeUntil.get(targetViewport) ?? 0;
-    this.activeUntil.set(targetViewport, Math.max(prev, until));
-  }
-
-  isEcho(sourceViewport: ViewportRole, nowMs = this.clock()): boolean {
-    if ((this.inFlightCounts.get(sourceViewport) ?? 0) > 0) {
-      return true;
-    }
-    const until = this.activeUntil.get(sourceViewport);
-    if (until === undefined) return false;
-    if (nowMs <= until) {
-      return true;
-    }
-    this.activeUntil.delete(sourceViewport);
-    return false;
-  }
-
-  clear(viewport?: ViewportRole): void {
-    if (viewport) {
-      this.activeUntil.delete(viewport);
-      this.inFlightCounts.delete(viewport);
-    } else {
-      this.activeUntil.clear();
-      this.inFlightCounts.clear();
-    }
-  }
-}
-
 export function pairedViewport(role: ViewportRole): ViewportRole {
   return role === 'portrait' ? 'landscape' : 'portrait';
 }

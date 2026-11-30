@@ -8,7 +8,6 @@ import {
   computeFrameStats,
   computeProportionalScroll,
   DOM_PIERCE_LIMITS,
-  EchoLoopGuard,
   extractToggleState,
   fingerprintsReferSameTarget,
   isActivationKey,
@@ -106,22 +105,6 @@ describe('3-tier mirror-core', () => {
     expect(computeProportionalScroll(0, 0, 1000)).toBe(0);
     expect(computeProportionalScroll(300, 1000, 0)).toBe(0);
     expect(computeProportionalScroll(1500, 1000, 800)).toBe(800);
-  });
-
-  test('EchoLoopGuard blocks bounced events inside replay window and expires afterward', () => {
-    let now = 10_000;
-    const guard = new EchoLoopGuard(100, () => now);
-
-    // Viewport A replays into Viewport B (landscape)
-    guard.markReplaying('landscape');
-    expect(guard.isEcho('landscape')).toBe(true);
-    expect(guard.isEcho('portrait')).toBe(false);
-
-    now += 80;
-    expect(guard.isEcho('landscape')).toBe(true);
-
-    now += 25; // total 105ms > 100ms window
-    expect(guard.isEcho('landscape')).toBe(false);
   });
 
   test('computeFrameStats accurately calculates fps, p95, and >20ms jank count', () => {

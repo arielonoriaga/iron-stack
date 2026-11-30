@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { launchElectronSession } from '../test/e2e/lib/electron-harness';
 import type { ControlSocketClientApi } from '../test/e2e/lib/types';
+import { evalPane, sleep } from './harness-pane-eval';
 
 type Pane = 'portrait' | 'landscape';
 
@@ -143,8 +144,6 @@ function parseArgs(argv: string[]) {
     appRoot: get('--app'),
   };
 }
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const FULL_BUTTON_CSS =
   'body{margin:0}#go{position:fixed;inset:0;width:100vw;height:100vh;font-size:24px}' +
@@ -423,19 +422,6 @@ function startServers(counter: HitCounter) {
   const b = Bun.serve<{ path: string }, never>({ hostname: '127.0.0.1', port: 0, fetch: respond, websocket });
   origins = { a: 'http://127.0.0.1:' + a.port, b: 'http://localhost:' + b.port, wsA: 'ws://127.0.0.1:' + a.port };
   return { origins, stop: () => { a.stop(true); b.stop(true); } };
-}
-
-async function evalPane(ctl: ControlSocketClientApi, tabId: string, pane: Pane, expr: string): Promise<unknown> {
-  const res = await ctl.evalJs('JSON.stringify(' + expr + ')', pane, tabId);
-  let value: unknown = res.value;
-  for (let i = 0; i < 2 && typeof value === 'string'; i += 1) {
-    try {
-      value = JSON.parse(value);
-    } catch {
-      break;
-    }
-  }
-  return value;
 }
 
 async function waitPanesReady(ctl: ControlSocketClientApi, tabId: string, timeoutMs: number): Promise<Record<Pane, boolean>> {

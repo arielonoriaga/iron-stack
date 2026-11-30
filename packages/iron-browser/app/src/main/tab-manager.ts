@@ -257,6 +257,11 @@ function closeWebContentsIfOpen(wc: WebContents): void {
 }
 
 const NAV_MIRROR_SUPPRESS_MS = 3500;
+const SPA_MEMORY_AUTH_RELOAD = {
+  sessionStorageWriteWindowMs: 1500,
+  delegatedRouterSettleMs: 400,
+  reloadCooldownMs: 8_000,
+} as const;
 const OFFSCREEN_ACTIVE_FPS = 60;
 const OFFSCREEN_PAUSED_FPS = 1;
 const MAX_CLOSED_TABS = 10;
@@ -1488,8 +1493,7 @@ export class TabManager implements MirrorViewportLookup {
           const ssAgeAtSyncMs =
             nowTimer - this.tabEventBus.getLastSessionStorageWriteMs(freshTab.id);
           void (async () => {
-            const guard = this.mirrorRelay.getGuard(freshTab.id);
-            guard.beginReplaying(pairedRole);
+            const replayToken = this.mirrorRelay.beginOpaqueReplay(targetWc);
             freshTab.spaSyncInFlight[pairedRole] = true;
             let transitioned = false;
             try {
@@ -1534,7 +1538,7 @@ export class TabManager implements MirrorViewportLookup {
               transitioned = false;
             } finally {
               freshTab.spaSyncInFlight[pairedRole] = false;
-              guard.endReplaying(pairedRole);
+              this.mirrorRelay.endPaneReplay(targetWc, replayToken);
             }
 
             if (
@@ -1550,19 +1554,11 @@ export class TabManager implements MirrorViewportLookup {
               return;
             }
 
-            // Defense-in-depth for SPAs that cache `sessionStorage` auth tokens in memory only on boot
-            // (e.g. SolidJS/React module-level JWT signals on PIN unlock): ONLY when `sessionStorage` was
-            // written immediately alongside this route transition (<= 1500ms) AND after 400ms (allowing
-            // async delegated routers like SvelteKit/Next.js to settle without interference) the paired
-            // viewport is still bounced right back to `beforeTargetUrl`, reload it once to hydrate auth.
-            if (
-              transitioned &&
-              freshTab.session === 'shared' &&
-              ssAgeAtSyncMs >= 0 &&
-              ssAgeAtSyncMs <= 1500
-            ) {
-              await new Promise<void>((r) => setTimeout(r, 400));
-              if (
+            const sessionStorageWrittenWithRoute =
+              ssAgeAtSyncMs >= 0 && ssAgeAtSyncMs <= SPA_MEMORY_AUTH_RELOAD.sessionStorageWriteWindowMs;
+            if (transitioned && freshTab.session === 'shared' && sessionStorageWrittenWithRoute) {
+              await new Promise<void>((r) => setTimeout(r, SPA_MEMORY_AUTH_RELOAD.delegatedRouterSettleMs));
+              const pairedBouncedBackBeforeMemoryAuthHydrated =
                 !this.disposed &&
                 !targetWc.isDestroyed() &&
                 !wc.isDestroyed() &&
@@ -1575,11 +1571,11 @@ export class TabManager implements MirrorViewportLookup {
                 targetWc.getURL() !== targetUrl &&
                 !this.wcLoadStates.has(targetWc.id) &&
                 !this.pendingReloads.has(tabId) &&
-                !this.pendingInPageSyncTimers.has(tabId)
-              ) {
+                !this.pendingInPageSyncTimers.has(tabId);
+              if (pairedBouncedBackBeforeMemoryAuthHydrated) {
                 const nowReconcile = Date.now();
                 const reconcileKey = `spa:${freshTab.id}:${pairedRole}:${targetUrl}`;
-                if (nowReconcile - (this.routeReconcileCooldowns.get(reconcileKey) ?? 0) > 8_000) {
+                if (nowReconcile - (this.routeReconcileCooldowns.get(reconcileKey) ?? 0) > SPA_MEMORY_AUTH_RELOAD.reloadCooldownMs) {
                   this.routeReconcileCooldowns.set(reconcileKey, nowReconcile);
                   freshTab.navSuppressUntil[pairedRole] = nowReconcile + NAV_MIRROR_SUPPRESS_MS;
                   freshTab.navSuppressUrl[pairedRole] = targetUrl;
@@ -4862,17 +4858,9 @@ export class TabManager implements MirrorViewportLookup {
       }),
     );
 
-    const guard = this.mirrorRelay.getGuard(tab.id);
     const withReplayGuard = async <T>(role: ViewportRole, fn: () => Promise<T>): Promise<T> => {
-      if (simulateHuman) {
-        return await fn();
-      }
-      guard.beginReplaying(role);
-      try {
-        return await fn();
-      } finally {
-        guard.endReplaying(role);
-      }
+      const wc = simulateHuman ? null : this.getViewportWebContents(tab.id, role);
+      return wc ? await this.mirrorRelay.runOpaqueReplay(wc, fn) : await fn();
     };
     const outcomes: Record<string, unknown> = {};
     if (!simulateHuman) {
@@ -4957,9 +4945,6 @@ export class TabManager implements MirrorViewportLookup {
           await withReplayGuard(role, async () => {
             if (x !== undefined && y !== undefined) {
               await this.mirrorRelay.dispatchTrustedClick(wc, x, y, 'left', 1, [], inputScale);
-              if (!simulateHuman) {
-                guard.markReplaying(role);
-              }
             }
             await this.mirrorRelay.dispatchTrustedText(wc, params.text ?? '');
           });

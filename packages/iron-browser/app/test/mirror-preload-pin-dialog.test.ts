@@ -2,15 +2,27 @@ import { describe, expect, test } from 'bun:test';
 import path from 'node:path';
 import vm from 'node:vm';
 
-/**
- * In-memory transpile of `src/preload/mirror-preload.ts` (zero coupling to `dist/`)
- * executed inside `node:vm` with Blink-accurate per-listener microtask checkpoints:
- * capture listeners run -> microtasks drain -> target handler runs -> bubble listeners run.
- */
+type IpcHandler = (ev: unknown, payload: any) => void;
+
+function addIpcHandler(handlers: Map<string, IpcHandler[]>, channel: string, handler: IpcHandler): void {
+  handlers.set(channel, [...(handlers.get(channel) ?? []), handler]);
+}
+
+function emitToIpcHandlers(handlers: Map<string, IpcHandler[]>, channel: string, payload: unknown): void {
+  for (const handler of handlers.get(channel) ?? []) handler({}, payload);
+}
+
+async function runAnimationFrames(pendingFrames: Array<() => void>, afterFrame: () => Promise<void>, count: number) {
+  for (let i = 0; i < count; i += 1) {
+    for (const frame of pendingFrames.splice(0)) frame();
+    await afterFrame();
+  }
+}
+
 async function loadPreloadInVm() {
-  const entryPath = path.join(import.meta.dir, '..', 'src', 'preload', 'mirror-preload.ts');
+  const preloadSourceEntry = path.join(import.meta.dir, '..', 'src', 'preload', 'mirror-preload.ts');
   const build = await Bun.build({
-    entrypoints: [entryPath],
+    entrypoints: [preloadSourceEntry],
     target: 'node',
     format: 'cjs',
     external: ['electron'],
@@ -22,6 +34,8 @@ async function loadPreloadInVm() {
 
   const sent: Array<{ channel: string; payload: any }> = [];
   const domQueryHandlers: Array<(ev: unknown, payload: any) => void> = [];
+  const ipcHandlers = new Map<string, IpcHandler[]>();
+  const pendingFrames: Array<() => void> = [];
 
   type ListenerEntry = { fn: (ev: any) => void; capture: boolean };
   const winListeners = new Map<string, ListenerEntry[]>();
@@ -159,8 +173,8 @@ async function loadPreloadInVm() {
         return backdrop;
       }
       if (activeDialogMode === 'native') {
-        // Native <dialog open> showModal() targets <dialog> itself even on ::backdrop clicks!
-        return nativeDialog;
+        const showModalDialogReceivesBackdropClicks = nativeDialog;
+        return showModalDialogReceivesBackdropClicks;
       }
       return fakeBody;
     },
@@ -199,7 +213,10 @@ async function loadPreloadInVm() {
     },
     postMessage: () => {},
     getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }),
-    requestAnimationFrame: () => 1,
+    requestAnimationFrame: (fn: () => void) => {
+      pendingFrames.push(fn);
+      return pendingFrames.length;
+    },
     cancelAnimationFrame: () => {},
     MutationObserver: class {
       observe() {}
@@ -216,6 +233,7 @@ async function loadPreloadInVm() {
       },
       on: (channel: string, handler: (ev: unknown, payload: any) => void) => {
         if (channel === 'iron:dom-query') domQueryHandlers.push(handler);
+        addIpcHandler(ipcHandlers, channel, handler);
       },
     },
   };
@@ -272,12 +290,7 @@ async function loadPreloadInVm() {
     }
   };
 
-  /**
-   * Dispatches a trusted browser event with Blink's real per-listener microtask checkpoint:
-   * 1. Capture listeners run -> microtasks drain (BEFORE target handler!)
-   * 2. Target handler runs (may call ev.preventDefault() / ev.stopPropagation()) -> microtasks drain
-   * 3. Bubble listeners run (unless stopPropagation() was called) -> microtasks drain
-   */
+  const blinkMicrotaskCheckpoint = drainMicrotasks;
   const dispatchBlinkEvent = async (
     type: string,
     baseEv: Record<string, unknown>,
@@ -304,24 +317,29 @@ async function loadPreloadInVm() {
     for (const entry of listeners) {
       if (!entry.capture) continue;
       entry.fn(ev);
-      await drainMicrotasks(); // Real Blink checkpoint right after capture listener!
+      await blinkMicrotaskCheckpoint();
     }
     if (targetHandler) {
       targetHandler(ev);
-      await drainMicrotasks();
+      await blinkMicrotaskCheckpoint();
     }
     if (!propagationStopped) {
       for (const entry of listeners) {
         if (entry.capture) continue;
         entry.fn(ev);
-        await drainMicrotasks();
+        await blinkMicrotaskCheckpoint();
       }
     }
   };
 
+  const emitIpc = (channel: string, payload: unknown) => emitToIpcHandlers(ipcHandlers, channel, payload);
+  const runFrames = (count: number) => runAnimationFrames(pendingFrames, drainMicrotasks, count);
+
   return {
     sent,
     domQueryHandlers,
+    emitIpc,
+    runFrames,
     pinInput,
     textInput,
     countrySelect,
@@ -622,5 +640,117 @@ describe('mirror-preload PIN keydown & Kobalte/native dialog dismissal regressio
       'keydown:3',
       'keyup:3',
     ]);
+  });
+});
+
+describe('mirror-preload replay echo tagging', () => {
+  const CHANNEL = {
+    capture: 'iron:mirror-capture',
+    domQueryReply: 'iron:dom-query-reply',
+    replayBegin: 'iron:replay-begin',
+    replayEnd: 'iron:replay-end',
+  } as const;
+  const REPLAY_BEGIN = CHANNEL.replayBegin;
+  const REPLAY_END = CHANNEL.replayEnd;
+  const capturesOf = (env: Awaited<ReturnType<typeof loadPreloadInVm>>, kind: string) =>
+    env.sent.filter((s) => s.channel === CHANNEL.capture && s.payload.kind === kind).map((s) => s.payload);
+  const clickAt = async (env: Awaited<ReturnType<typeof loadPreloadInVm>>, x: number, y: number) => {
+    await env.dispatchBlinkEvent('pointerdown', { button: 0, clientX: x, clientY: y, target: env.textInput });
+    await env.dispatchBlinkEvent('click', { button: 0, detail: 1, clientX: x, clientY: y, target: env.textInput });
+    await env.advanceTime(5);
+  };
+
+  test('a trusted click at an open replay point is tagged with that replay, a click elsewhere is not', async () => {
+    const env = await loadPreloadInVm();
+    env.setDialogMode('none');
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-click', spec: { points: [{ x: 50, y: 60 }] } });
+    await clickAt(env, 51, 59);
+    await clickAt(env, 300, 300);
+    expect(capturesOf(env, 'click').map((c) => c.replayOf)).toEqual(['replay-click', undefined]);
+  });
+
+  test('a real click right after a replayed one, before any timer runs, is not tagged', async () => {
+    const env = await loadPreloadInVm();
+    env.setDialogMode('none');
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-burst', spec: { points: [{ x: 50, y: 60 }] } });
+    for (const [x, y] of [
+      [50, 60],
+      [300, 300],
+    ] as const) {
+      await env.dispatchBlinkEvent('pointerdown', { button: 0, clientX: x, clientY: y, target: env.textInput });
+      await env.dispatchBlinkEvent('click', { button: 0, detail: 1, clientX: x, clientY: y, target: env.textInput });
+    }
+    await env.advanceTime(5);
+    expect(capturesOf(env, 'click').map((c) => c.replayOf)).toEqual(['replay-burst', undefined]);
+  });
+
+  test('the point a replayed resolveTarget returns is registered for that replay', async () => {
+    const env = await loadPreloadInVm();
+    env.setDialogMode('none');
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-resolved', spec: {} });
+    for (const handler of env.domQueryHandlers) {
+      handler({}, {
+        reqId: 'q1',
+        op: 'resolveTarget',
+        args: {
+          fingerprint: { tag: 'input', ariaLabel: 'Order note', cssPath: 'input', isCanvas: false, relViewportX: 0, relViewportY: 0 },
+          replayToken: 'replay-resolved',
+          scrollIntoView: false,
+        },
+      });
+    }
+    const reply = env.sent.find((s) => s.channel === CHANNEL.domQueryReply)!.payload.result;
+    expect(reply.found).toBe(true);
+    await clickAt(env, reply.x, reply.y);
+    expect(capturesOf(env, 'click').map((c) => c.replayOf)).toEqual(['replay-resolved']);
+  });
+
+  test('a capture deferred to the overlay-dismiss timer keeps the tag of the pointerdown that started it', async () => {
+    const env = await loadPreloadInVm();
+    env.setDialogMode('kobalte');
+    env.dialogCard.removeAttribute('data-closed');
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-dismiss', spec: { points: [{ x: 10, y: 10 }] } });
+    await env.dispatchBlinkEvent('pointerdown', { button: 0, clientX: 10, clientY: 10, target: env.backdrop }, () =>
+      env.dialogCard.setAttribute('data-closed', ''),
+    );
+    await env.advanceTime(70);
+    const dismissed = capturesOf(env, 'click');
+    expect(dismissed.length).toBe(1);
+    expect(dismissed[0]!.fingerprint.dismissedOverlay).toBe(true);
+    expect(dismissed[0]!.replayOf).toBe('replay-dismiss');
+  });
+
+  test('a replayed key is tagged even when the page stops propagation, another key is not', async () => {
+    const env = await loadPreloadInVm();
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-key', spec: { keys: ['1'] } });
+    const stopPropagation = (ev: any) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    await env.dispatchBlinkEvent('keydown', { key: '1', code: 'Digit1', target: env.pinInput }, stopPropagation);
+    await env.advanceTime(5);
+    await env.dispatchBlinkEvent('keydown', { key: '2', code: 'Digit2', target: env.pinInput }, stopPropagation);
+    await env.advanceTime(5);
+    expect(capturesOf(env, 'keydown').map((c) => [c.key, c.replayOf])).toEqual([
+      ['1', 'replay-key'],
+      ['2', undefined],
+    ]);
+  });
+
+  test('a replay stays open until two frames after its end, and a hidden page closes it at the hard cap', async () => {
+    const env = await loadPreloadInVm();
+    env.setDialogMode('none');
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-settle', spec: { points: [{ x: 50, y: 60 }] } });
+    env.emitIpc(REPLAY_END, { token: 'replay-settle' });
+    await clickAt(env, 50, 60);
+    await env.runFrames(2);
+    await clickAt(env, 50, 60);
+    expect(capturesOf(env, 'click').map((c) => c.replayOf)).toEqual(['replay-settle', undefined]);
+
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-hidden', spec: { points: [{ x: 50, y: 60 }] } });
+    env.emitIpc(REPLAY_END, { token: 'replay-hidden' });
+    await env.advanceTime(3000);
+    await clickAt(env, 50, 60);
+    expect(capturesOf(env, 'click').at(-1)!.replayOf).toBeUndefined();
   });
 });

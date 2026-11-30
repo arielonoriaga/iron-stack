@@ -3,10 +3,11 @@ import { EventEmitter } from 'node:events';
 import type { IpcMainEvent, WebContents } from 'electron';
 import {
   MirrorRelay,
+  REPLAY_ECHO_CHANNEL,
   type IpcMainLike,
   type MirrorViewportLookup,
 } from '../src/main/mirror-relay';
-import type { ElementFingerprint, MirrorCaptureEvent, MirrorMissInfo } from '../src/shared/types';
+import type { ElementFingerprint, MirrorCaptureEvent, MirrorMissInfo, ViewportRole } from '../src/shared/types';
 
 class FakeIpcMain extends EventEmitter implements IpcMainLike {}
 
@@ -28,6 +29,7 @@ class FakeWebContents {
   readonly debugger = new FakeDebugger();
   readonly sentQueries: Array<{ reqId: string; op: string; args: Record<string, unknown> }> = [];
   readonly inputEvents: Array<Record<string, unknown>> = [];
+  readonly replayMessages: Array<{ channel: string; payload: unknown }> = [];
   destroyed = false;
   url: string;
   mainFrame: { origin: string } | null;
@@ -53,6 +55,13 @@ class FakeWebContents {
     if (channel === 'iron:dom-query' && payload && typeof payload === 'object') {
       this.sentQueries.push(payload as { reqId: string; op: string; args: Record<string, unknown> });
     }
+    if (channel === REPLAY_ECHO_CHANNEL.begin || channel === REPLAY_ECHO_CHANNEL.end) {
+      this.replayMessages.push({ channel, payload });
+    }
+  }
+
+  replyTo(relay: MirrorRelay, reqId: string, result: unknown): void {
+    relayIpc.get(relay)!.emit('iron:dom-query-reply', makeIpcEvent(this), { reqId, result });
   }
 
   sendInputEvent(ev: Record<string, unknown>): void {
@@ -92,6 +101,9 @@ async function flushMicrotasks(turns = 6): Promise<void> {
 }
 
 const relaysToDispose: MirrorRelay[] = [];
+const relayIpc = new WeakMap<MirrorRelay, FakeIpcMain>();
+const SPAN_TAB = 'tab-replay-span';
+const DOM_OP = { applyScroll: 'applyScroll', focusInput: 'focusInput' } as const;
 const MOUSE_EVENT = 'Input.dispatchMouseEvent';
 const RELEASED = 'mouseReleased';
 
@@ -102,6 +114,7 @@ function createRelay(
   const ipc = new FakeIpcMain();
   const relay = new MirrorRelay(lookup, ipc, nowFn);
   relaysToDispose.push(relay);
+  relayIpc.set(relay, ipc);
   return { relay, ipc };
 }
 
@@ -930,95 +943,20 @@ describe('MirrorRelay M4A security & replication', () => {
     expect(sessions).toEqual([undefined, undefined, undefined]);
   });
 
-  test('EchoLoopGuard beginReplaying keeps isEcho=true across >140ms async dispatch until endReplaying', async () => {
-    let now = 1000;
-    const portrait = new FakeWebContents(71);
-    const landscape = new FakeWebContents(72);
-    const { relay, ipc } = createRelay(
-      {
-        findByWebContentsId: (id) =>
-          id === portrait.id
-            ? {
-                tabId: 'tab-echo-async',
-                role: 'portrait',
-                mirrorEnabled: true,
-                pairedWebContents: landscape as unknown as WebContents,
-                pairedScale: 1,
-              }
-            : null,
-      },
-      () => now,
-    );
-
-    const guard = relay.getGuard('tab-echo-async');
-    guard.beginReplaying('portrait');
-    now += 500; // Far past 140ms fixed window while async dispatch is still in-flight.
-    expect(guard.isEcho('portrait', now)).toBe(true);
-
-    ipc.emit('iron:mirror-capture', makeIpcEvent(portrait), {
-      kind: 'click',
-      fingerprint: makeButtonFp(),
-      button: 'left',
-      clickCount: 1,
-      modifiers: [],
-    } satisfies MirrorCaptureEvent);
-    await flushMicrotasks();
-    expect(landscape.sentQueries.length).toBe(0);
-
-    guard.endReplaying('portrait', now);
-    expect(guard.isEcho('portrait', now + 100)).toBe(true);
-    expect(guard.isEcho('portrait', now + 141)).toBe(false);
-  });
-
-  test('all 7 non-click active replayEvent branches hold beginReplaying across >140ms slow queryDom/beforeMouseDispatch and failing CDP dispatch without echo bounce', async () => {
-    let now = 2000;
+  test('every replay branch opens a replay span before its first query and closes it after dispatch, even when dispatch fails', async () => {
     const portrait = new FakeWebContents(81);
     const landscape = new FakeWebContents(82);
-
-    let failNextMouseReleased = false;
     landscape.debugger.sendCommand = async (method: string, params?: Record<string, unknown>) => {
       landscape.debugger.commands.push({ method, params });
-      if (failNextMouseReleased && method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
-        throw new Error('simulated mouseReleased failure');
-      }
+      if (method === MOUSE_EVENT && params?.type === RELEASED) throw new Error('simulated mouseReleased failure');
       return {};
     };
-
-    const { relay, ipc } = createRelay(
-      {
-        findByWebContentsId: (id) => {
-          if (id === portrait.id) {
-            return {
-              tabId: 'tab-nonclick-guard',
-              role: 'portrait',
-              mirrorEnabled: true,
-              pairedWebContents: landscape as unknown as WebContents,
-              pairedScale: 1,
-            };
-          }
-          if (id === landscape.id) {
-            return {
-              tabId: 'tab-nonclick-guard',
-              role: 'landscape',
-              mirrorEnabled: true,
-              pairedWebContents: portrait as unknown as WebContents,
-              pairedScale: 1,
-            };
-          }
-          return null;
-        },
-        beforeMouseDispatch: async () => {
-          // Simulate slow surface priming > 140ms window.
-          now += 250;
-          await Promise.resolve();
-          // While beforeMouseDispatch is running, an echo capture from landscape must be suppressed.
-          expect(relay.getGuard('tab-nonclick-guard').isEcho('landscape')).toBe(true);
-        },
-      },
-      () => now,
-    );
-
-    const guard = relay.getGuard('tab-nonclick-guard');
+    const { relay } = createRelay({
+      findByWebContentsId: (id) =>
+        id === landscape.id
+          ? { tabId: SPAN_TAB, role: 'landscape', mirrorEnabled: true, pairedWebContents: portrait as unknown as WebContents, pairedScale: 1 }
+          : null,
+    });
     const sliderFp: ElementFingerprint = {
       tag: 'input',
       role: 'slider',
@@ -1028,212 +966,130 @@ describe('MirrorRelay M4A security & replication', () => {
       relViewportX: 0.5,
       relViewportY: 0.5,
     };
-    const btnFp = makeButtonFp({ id: 'btn-nc', testId: 'btn-nc' });
+    const btnFp = makeButtonFp({ id: 'btn-span', testId: 'btn-span' });
+    const captures: MirrorCaptureEvent[] = [
+      { kind: 'scroll', ratioX: 0, ratioY: 0.5, scrollX: 0, scrollY: 120 },
+      { kind: 'wheel', fingerprint: btnFp, deltaX: 0, deltaY: 40 },
+      { kind: 'input', fingerprint: makeButtonFp({ tag: 'input' }), value: 'hi', inputOp: 'insertText', insertedText: 'i' },
+      { kind: 'keydown', fingerprint: btnFp, key: 'Enter', code: 'Enter', modifiers: [] },
+      { kind: 'pointerdown', fingerprint: sliderFp, button: 'left', clickCount: 1, modifiers: [] },
+      { kind: 'hover', fingerprint: sliderFp, button: 'left', clickCount: 0, modifiers: [] },
+      { kind: 'pointerup', fingerprint: sliderFp, button: 'left', clickCount: 1, modifiers: [] },
+      { kind: 'click', fingerprint: btnFp, button: 'left', clickCount: 1, modifiers: [] },
+    ];
 
-    const triggerEchoCheck = (): void => {
-      ipc.emit('iron:mirror-capture', makeIpcEvent(landscape), {
-        kind: 'click',
-        fingerprint: btnFp,
-        button: 'left',
-        clickCount: 1,
-        modifiers: [],
-      } satisfies MirrorCaptureEvent);
+    for (const capture of captures) {
+      const queriesBefore = landscape.sentQueries.length;
+      const spansBefore = landscape.replayMessages.length;
+      const replay = relay.replayEvent(SPAN_TAB, 'landscape', landscape as unknown as WebContents, capture);
+      await flushMicrotasks();
+      const opened = landscape.replayMessages.slice(spansBefore);
+      expect(opened.map((m) => m.channel)).toEqual([REPLAY_ECHO_CHANNEL.begin]);
+      const token = (opened[0]!.payload as { token: string }).token;
+      const query = landscape.sentQueries[queriesBefore]!;
+      if (query.op !== DOM_OP.applyScroll) expect(query.args.replayToken).toBe(token);
+      const reply = query.op === DOM_OP.focusInput ? { found: true, currentValue: 'h' } : { found: true, ok: true, x: 40, y: 40 };
+      landscape.replyTo(relay, query.reqId, reply);
+      await replay;
+      expect(landscape.replayMessages.slice(spansBefore + 1)).toEqual([
+        { channel: REPLAY_ECHO_CHANNEL.end, payload: { token } },
+      ]);
+    }
+    expect(portrait.sentQueries.length).toBe(0);
+  });
+
+  test('replay spans declare the keys, text and fallback points their dispatch produces', async () => {
+    const portrait = new FakeWebContents(83);
+    const landscape = new FakeWebContents(84);
+    const { relay } = createRelay({
+      findByWebContentsId: (id) =>
+        id === landscape.id
+          ? { tabId: SPAN_TAB, role: 'landscape', mirrorEnabled: true, pairedWebContents: portrait as unknown as WebContents, pairedScale: 1 }
+          : null,
+    });
+    const specOf = async (capture: MirrorCaptureEvent): Promise<unknown> => {
+      const spansBefore = landscape.replayMessages.length;
+      const replay = relay.replayEvent(SPAN_TAB, 'landscape', landscape as unknown as WebContents, capture);
+      await flushMicrotasks();
+      const query = landscape.sentQueries.at(-1);
+      if (query) landscape.replyTo(relay, query.reqId, { found: false });
+      await replay;
+      return (landscape.replayMessages[spansBefore]!.payload as { spec: unknown }).spec;
     };
-
-    // 1. scroll (slow queryDom >140ms)
-    const scrollP = relay.replayEvent('tab-nonclick-guard', 'landscape', landscape as unknown as WebContents, {
-      kind: 'scroll',
-      ratioX: 0,
-      ratioY: 0.5,
-      scrollX: 0,
-      scrollY: 120,
+    expect(await specOf({ kind: 'keyup', fingerprint: makeButtonFp(), key: 'q', code: 'KeyQ', modifiers: [] })).toEqual({ keys: ['q'] });
+    expect(await specOf({ kind: 'wheel', fingerprint: makeButtonFp(), deltaX: 0, deltaY: 10 })).toEqual({
+      points: [{ x: 100, y: 100 }],
+      scroll: true,
     });
+    expect(
+      await specOf({ kind: 'input', fingerprint: makeButtonFp({ tag: 'input' }), value: 'abc' }),
+    ).toEqual({ keys: ['a', 'Backspace', 'Delete'], text: 'abc', scroll: true });
+  });
+
+  test('tagged echoes are dropped, while untagged input from the pane being replayed into is still mirrored', async () => {
+    const portrait = new FakeWebContents(85);
+    const landscape = new FakeWebContents(86);
+    const keyboard: string[] = [];
+    const panes = new Map<number, { role: ViewportRole; paired: FakeWebContents }>([
+      [portrait.id, { role: 'portrait', paired: landscape }],
+      [landscape.id, { role: 'landscape', paired: portrait }],
+    ]);
+    const { relay, ipc } = createRelay({
+      findByWebContentsId: (id) => {
+        const pane = panes.get(id);
+        if (!pane) return null;
+        return { tabId: SPAN_TAB, role: pane.role, mirrorEnabled: true, pairedWebContents: pane.paired as unknown as WebContents, pairedScale: 1 };
+      },
+      onKeyboardEvent: (_tab, role, ev) => keyboard.push(`${role}:${ev.key}`),
+    });
+    const click = (id: string): MirrorCaptureEvent => ({
+      kind: 'click',
+      fingerprint: makeButtonFp({ id, testId: id }),
+      button: 'left',
+      clickCount: 1,
+      modifiers: [],
+    });
+
+    const inFlight = relay.replayEvent(SPAN_TAB, 'landscape', landscape as unknown as WebContents, click('from-portrait'));
     await flushMicrotasks();
-    now += 250;
-    expect(guard.isEcho('landscape')).toBe(true);
-    triggerEchoCheck();
-    ipc.emit('iron:dom-query-reply', makeIpcEvent(landscape), {
-      reqId: landscape.sentQueries[0]!.reqId,
-      result: { found: true, ok: true },
-    });
-    await scrollP;
-    expect(portrait.sentQueries.length).toBe(0);
-    expect(guard.isEcho('landscape')).toBe(true);
-    now += 141;
-    expect(guard.isEcho('landscape')).toBe(false);
+    const token = (landscape.replayMessages[0]!.payload as { token: string }).token;
 
-    // 2. wheel (slow queryDom >140ms)
-    const wheelP = relay.replayEvent('tab-nonclick-guard', 'landscape', landscape as unknown as WebContents, {
-      kind: 'wheel',
-      fingerprint: btnFp,
-      deltaX: 0,
-      deltaY: 60,
-    });
-    await flushMicrotasks();
-    now += 250;
-    expect(guard.isEcho('landscape')).toBe(true);
-    triggerEchoCheck();
-    ipc.emit('iron:dom-query-reply', makeIpcEvent(landscape), {
-      reqId: landscape.sentQueries[1]!.reqId,
-      result: { found: true, x: 50, y: 60 },
-    });
-    await wheelP;
-    expect(portrait.sentQueries.length).toBe(0);
-    now += 141;
-    expect(guard.isEcho('landscape')).toBe(false);
-
-    // 3. input.needsClick (slow queryDom + slow beforeMouseDispatch >140ms)
-    const inputP = relay.replayEvent('tab-nonclick-guard', 'landscape', landscape as unknown as WebContents, {
-      kind: 'input',
-      fingerprint: makeButtonFp({ tag: 'input', role: 'checkbox', id: 'chk-1', cssPath: '#chk-1' }),
-      inputType: 'checkbox',
-      value: 'on',
-      checked: true,
-    });
-    await flushMicrotasks();
-    now += 200;
-    expect(guard.isEcho('landscape')).toBe(true);
-    triggerEchoCheck();
-    ipc.emit('iron:dom-query-reply', makeIpcEvent(landscape), {
-      reqId: landscape.sentQueries[2]!.reqId,
-      result: { found: true, needsClick: true, x: 70, y: 80 },
-    });
-    await inputP;
-    expect(portrait.sentQueries.length).toBe(0);
-    now += 141;
-    expect(guard.isEcho('landscape')).toBe(false);
-
-    // 4. keydown (slow queryDom >140ms)
-    const keyP = relay.replayEvent('tab-nonclick-guard', 'landscape', landscape as unknown as WebContents, {
+    ipc.emit('iron:mirror-capture', makeIpcEvent(landscape), { ...click('from-portrait'), replayOf: token });
+    ipc.emit('iron:mirror-capture', makeIpcEvent(landscape), {
       kind: 'keydown',
-      fingerprint: btnFp,
+      fingerprint: makeButtonFp(),
       key: 'Enter',
       code: 'Enter',
       modifiers: [],
+      replayOf: token,
     });
+    ipc.emit('iron:key-observe', makeIpcEvent(landscape), { kind: 'keydown', key: 'x', code: 'KeyX', replayOf: token });
     await flushMicrotasks();
-    now += 200;
-    expect(guard.isEcho('landscape')).toBe(true);
-    triggerEchoCheck();
-    ipc.emit('iron:dom-query-reply', makeIpcEvent(landscape), {
-      reqId: landscape.sentQueries[3]!.reqId,
-      result: { found: true, x: 30, y: 30 },
-    });
-    await keyP;
     expect(portrait.sentQueries.length).toBe(0);
-    now += 141;
-    expect(guard.isEcho('landscape')).toBe(false);
+    expect(keyboard).toEqual([]);
 
-    // 5. hover (non-drag, slow queryDom + slow beforeMouseDispatch >140ms)
-    const hoverNonDragP = relay.replayEvent(
-      'tab-nonclick-guard',
-      'landscape',
-      landscape as unknown as WebContents,
-      {
-        kind: 'hover',
-        fingerprint: btnFp,
-        button: 'left',
-        clickCount: 0,
-        modifiers: [],
-      },
-    );
+    ipc.emit('iron:mirror-capture', makeIpcEvent(landscape), click('real-landscape-click'));
+    ipc.emit('iron:key-observe', makeIpcEvent(landscape), { kind: 'keydown', key: 'y', code: 'KeyY' });
     await flushMicrotasks();
-    now += 200;
-    expect(guard.isEcho('landscape')).toBe(true);
-    triggerEchoCheck();
-    ipc.emit('iron:dom-query-reply', makeIpcEvent(landscape), {
-      reqId: landscape.sentQueries[4]!.reqId,
-      result: { found: true, x: 45, y: 55 },
-    });
-    await hoverNonDragP;
-    expect(portrait.sentQueries.length).toBe(0);
-    now += 141;
-    expect(guard.isEcho('landscape')).toBe(false);
+    expect(portrait.sentQueries.map((q) => (q.args.fingerprint as ElementFingerprint).id)).toEqual(['real-landscape-click']);
+    expect(keyboard).toEqual(['landscape:y']);
 
-    // 6. pointerdown -> active-drag hover -> pointerup (with slow beforeMouseDispatch + rejecting CDP mouseReleased)
-    const pDownP = relay.replayEvent('tab-nonclick-guard', 'landscape', landscape as unknown as WebContents, {
-      kind: 'pointerdown',
-      fingerprint: sliderFp,
-      button: 'left',
-      clickCount: 1,
-      modifiers: [],
-    });
-    await flushMicrotasks();
-    now += 200;
-    expect(guard.isEcho('landscape')).toBe(true);
-    triggerEchoCheck();
-    ipc.emit('iron:dom-query-reply', makeIpcEvent(landscape), {
-      reqId: landscape.sentQueries[5]!.reqId,
-      result: { found: true, x: 100, y: 20 },
-    });
-    await pDownP;
-    expect(portrait.sentQueries.length).toBe(0);
-    now += 141;
-    expect(guard.isEcho('landscape')).toBe(false);
+    landscape.replyTo(relay, landscape.sentQueries[0]!.reqId, { found: false });
+    await inFlight;
+  });
 
-    const dragHoverP = relay.replayEvent('tab-nonclick-guard', 'landscape', landscape as unknown as WebContents, {
-      kind: 'hover',
-      fingerprint: sliderFp,
-      button: 'left',
-      clickCount: 0,
-      modifiers: [],
-    });
-    await flushMicrotasks();
-    now += 200;
-    expect(guard.isEcho('landscape')).toBe(true);
-    triggerEchoCheck();
-    ipc.emit('iron:dom-query-reply', makeIpcEvent(landscape), {
-      reqId: landscape.sentQueries[6]!.reqId,
-      result: { found: true, x: 140, y: 20 },
-    });
-    await dragHoverP;
-    expect(portrait.sentQueries.length).toBe(0);
-    now += 141;
-    expect(guard.isEcho('landscape')).toBe(false);
-
-    failNextMouseReleased = true;
-    const pUpP = relay.replayEvent('tab-nonclick-guard', 'landscape', landscape as unknown as WebContents, {
-      kind: 'pointerup',
-      fingerprint: sliderFp,
-      button: 'left',
-      clickCount: 1,
-      modifiers: [],
-    });
-    await flushMicrotasks();
-    now += 200;
-    expect(guard.isEcho('landscape')).toBe(true);
-    triggerEchoCheck();
-    ipc.emit('iron:dom-query-reply', makeIpcEvent(landscape), {
-      reqId: landscape.sentQueries[7]!.reqId,
-      result: { found: true, x: 140, y: 20 },
-    });
-    await pUpP;
-    // Even after CDP failure (falling back to sendInputEvent), endReplaying ran cleanly and sets the 140ms post-replay window.
-    expect(landscape.inputEvents.some((e) => e.type === 'mouseUp')).toBe(true);
-    expect(portrait.sentQueries.length).toBe(0);
-    expect(guard.isEcho('landscape')).toBe(true);
-    now += 141;
-    expect(guard.isEcho('landscape')).toBe(false);
-
-    // 7. click must not double-count inFlightCounts (exits guard cleanly in finally)
-    const clickP = relay.replayEvent('tab-nonclick-guard', 'landscape', landscape as unknown as WebContents, {
-      kind: 'click',
-      fingerprint: btnFp,
-      button: 'left',
-      clickCount: 1,
-      modifiers: [],
-    });
-    await flushMicrotasks();
-    now += 200;
-    expect(guard.isEcho('landscape')).toBe(true);
-    ipc.emit('iron:dom-query-reply', makeIpcEvent(landscape), {
-      reqId: landscape.sentQueries[8]!.reqId,
-      result: { found: true, x: 40, y: 40 },
-    });
-    await clickP;
-    expect(guard.isEcho('landscape')).toBe(true);
-    now += 141;
-    expect(guard.isEcho('landscape')).toBe(false);
+  test('an opaque replay wraps the whole operation and closes even when it throws', async () => {
+    const wc = new FakeWebContents(87);
+    const { relay } = createRelay({ findByWebContentsId: () => null });
+    await expect(
+      relay.runOpaqueReplay(wc as unknown as WebContents, async () => {
+        expect(wc.replayMessages.map((m) => m.channel)).toEqual([REPLAY_ECHO_CHANNEL.begin]);
+        throw new Error('agent action failed');
+      }),
+    ).rejects.toThrow('agent action failed');
+    const [begin, end] = wc.replayMessages;
+    expect(begin!.payload).toMatchObject({ spec: { any: true } });
+    expect(end).toEqual({ channel: REPLAY_ECHO_CHANNEL.end, payload: { token: (begin!.payload as { token: string }).token } });
   });
 
   test('dispatchTrustedKey preserves Digit code and text for preventDefault PIN keydown relay', async () => {

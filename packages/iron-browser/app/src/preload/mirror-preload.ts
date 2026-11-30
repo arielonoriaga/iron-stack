@@ -16,9 +16,103 @@ import {
   redactOuterHtml,
   TOGGLE_STATE_ATTRIBUTES,
 } from '../shared/mirror-core';
+import { parseReplayEchoSpec, ReplayEchoExpectations } from '../shared/replay-echo-expectations';
 import type { ElementFingerprint, MirrorCaptureEvent } from '../shared/types';
 
 let suppressScrollCapture = false;
+
+const REPLAY_SETTLE_QUIET_FRAMES = 2;
+const REPLAY_SETTLE_MAX_FRAMES = 120;
+const REPLAY_SETTLE_HARD_CAP_MS = 3000;
+const replayEchoes = new ReplayEchoExpectations();
+const replayTagByEvent = new WeakMap<Event, string>();
+let activeReplayTag: string | undefined;
+let replayTagClearScheduled = false;
+let topScrollEventCount = 0;
+
+function setActiveReplayTag(tag: string | undefined): void {
+  activeReplayTag = tag;
+  if (tag === undefined || replayTagClearScheduled) return;
+  replayTagClearScheduled = true;
+  setTimeout(() => {
+    replayTagClearScheduled = false;
+    activeReplayTag = undefined;
+  }, 0);
+}
+
+function withReplayTag(tag: string | undefined, send: () => void): void {
+  const previous = activeReplayTag;
+  activeReplayTag = tag;
+  try {
+    send();
+  } finally {
+    activeReplayTag = previous;
+  }
+}
+
+function underEventReplayTag<E extends Event>(handler: (ev: E) => void): (ev: E) => void {
+  return (ev) => withReplayTag(replayTagByEvent.get(ev) ?? activeReplayTag, () => handler(ev));
+}
+
+function tagReplayEcho<T extends object>(payload: T): T | (T & { replayOf: string }) {
+  return activeReplayTag ? { ...payload, replayOf: activeReplayTag } : payload;
+}
+
+function observeKeyWithoutMirroring(observation: Record<string, unknown>): void {
+  ipcRenderer.send('iron:key-observe', tagReplayEcho(observation));
+}
+
+function settleReplayEcho(token: string): void {
+  let frames = 0;
+  let quietFrames = 0;
+  let seenScrolls = topScrollEventCount;
+  const hardCap = setTimeout(() => replayEchoes.end(token), REPLAY_SETTLE_HARD_CAP_MS);
+  const step = () => {
+    frames += 1;
+    if (topScrollEventCount === seenScrolls) {
+      quietFrames += 1;
+    } else {
+      seenScrolls = topScrollEventCount;
+      quietFrames = 0;
+    }
+    if (quietFrames >= REPLAY_SETTLE_QUIET_FRAMES || frames >= REPLAY_SETTLE_MAX_FRAMES) {
+      clearTimeout(hardCap);
+      replayEchoes.end(token);
+      return;
+    }
+    window.requestAnimationFrame(step);
+  };
+  window.requestAnimationFrame(step);
+}
+
+function registerReplayPoint(token: unknown, result: unknown): void {
+  if (typeof token !== 'string' || !result || typeof result !== 'object') return;
+  const rec = result as { found?: unknown; x?: unknown; y?: unknown };
+  if (rec.found === false || typeof rec.x !== 'number' || typeof rec.y !== 'number') return;
+  if (!Number.isFinite(rec.x) || !Number.isFinite(rec.y)) return;
+  replayEchoes.addPoint(token, { x: rec.x, y: rec.y });
+}
+
+function setupReplayEchoBridge(): void {
+  ipcRenderer.on('iron:replay-begin', (_event, msg: unknown) => {
+    const rec = msg as { token?: unknown; spec?: unknown } | null;
+    if (!rec || typeof rec.token !== 'string') return;
+    replayEchoes.begin(rec.token, parseReplayEchoSpec(rec.spec));
+  });
+  ipcRenderer.on('iron:replay-end', (_event, msg: unknown) => {
+    const rec = msg as { token?: unknown } | null;
+    if (!rec || typeof rec.token !== 'string') return;
+    settleReplayEcho(rec.token);
+  });
+}
+
+function finalizeEvenIfTargetStopsPropagation<E extends Event>(finalizeInBubblePhase: (ev: E) => void, ev: E): void {
+  setTimeout(() => finalizeInBubblePhase(ev), 0);
+}
+
+function isTopDocumentScroll(ev: Event): boolean {
+  return ev.target === document || ev.target === document.documentElement || ev.target === document.body;
+}
 
 interface PiercedRoot {
   root: Document | ShadowRoot;
@@ -592,7 +686,42 @@ function mouseButtonName(button: number): 'left' | 'middle' | 'right' {
 }
 
 function sendCapture(event: MirrorCaptureEvent): void {
-  ipcRenderer.send('iron:mirror-capture', event);
+  ipcRenderer.send('iron:mirror-capture', tagReplayEcho(event));
+}
+
+function attachReplayEchoClassifier(win: Window, doc: Document): void {
+  const topOffset = (): { x: number; y: number } => {
+    if (win === window.top) return { x: 0, y: 0 };
+    const frame = getElementFrameContext(doc.documentElement);
+    return { x: frame.offsetX, y: frame.offsetY };
+  };
+  const classifyPointer = (ev: MouseEvent) => {
+    if (!ev.isTrusted) return;
+    const offset = topOffset();
+    setActiveReplayTag(replayEchoes.tokenForPointer(ev.clientX + offset.x, ev.clientY + offset.y));
+  };
+  const classifyKey = (ev: KeyboardEvent) => {
+    if (!ev.isTrusted) return;
+    setActiveReplayTag(replayEchoes.tokenForKey(ev.key));
+    if (activeReplayTag) replayTagByEvent.set(ev, activeReplayTag);
+  };
+  const rememberClickTag = (ev: MouseEvent) => {
+    if (ev.isTrusted && activeReplayTag) replayTagByEvent.set(ev, activeReplayTag);
+  };
+  const classifyInsertedText = (ev: Event) => {
+    const data = (ev as InputEvent).data;
+    if (!ev.isTrusted || typeof data !== 'string') return;
+    const tag = replayEchoes.tokenForText(data);
+    if (tag) setActiveReplayTag(tag);
+  };
+  const listen = { capture: true, passive: true } as const;
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'mousedown', 'mouseup', 'wheel'] as const) {
+    win.addEventListener(type, classifyPointer, listen);
+  }
+  win.addEventListener('keydown', classifyKey, listen);
+  win.addEventListener('keyup', classifyKey, listen);
+  win.addEventListener('click', rememberClickTag, listen);
+  win.addEventListener('beforeinput', classifyInsertedText, listen);
 }
 
 function resolveElementFromFingerprint(
@@ -850,6 +979,7 @@ function setupCaptureListeners(): void {
       clientY: number;
       modifiers: string[];
       pointerType: string;
+      replayOf: string | undefined;
     } | null;
   } | null = null;
 
@@ -959,6 +1089,7 @@ function setupCaptureListeners(): void {
     }
     if (attachedWins.has(win)) return;
     attachedWins.add(win);
+    attachReplayEchoClassifier(win, doc);
 
     win.addEventListener(
       'pointerdown',
@@ -1010,6 +1141,7 @@ function setupCaptureListeners(): void {
         const pointerType = ev.pointerType || undefined;
 
         const clickedInsideDialog = isClickInsideDialogCard(el, rawTarget, ev.clientX, ev.clientY);
+        const pointerDownReplayTag = activeReplayTag;
         const timer = setTimeout(() => {
           if (!pendingPointerDown || pendingPointerDown.el !== el) return;
           const entry = pendingPointerDown;
@@ -1022,14 +1154,16 @@ function setupCaptureListeners(): void {
             overlaysAfter < entry.overlaysBefore;
           if (dismissed) {
             suppressDismissedClickUntil = performance.now() + 500;
-            sendCapture({
-              kind: 'click',
-              fingerprint: { ...entry.fingerprint, dismissedOverlay: true },
-              button: entry.button,
-              clickCount: 1,
-              modifiers: entry.modifiers,
-              ...(entry.pointerType ? { pointerType: entry.pointerType } : {}),
-            });
+            withReplayTag(pointerDownReplayTag, () =>
+              sendCapture({
+                kind: 'click',
+                fingerprint: { ...entry.fingerprint, dismissedOverlay: true },
+                button: entry.button,
+                clickCount: 1,
+                modifiers: entry.modifiers,
+                ...(entry.pointerType ? { pointerType: entry.pointerType } : {}),
+              }),
+            );
           }
         }, 60);
 
@@ -1059,6 +1193,7 @@ function setupCaptureListeners(): void {
           clientY: ev.clientY,
           modifiers: getModifiers(ev),
           pointerType: ev.pointerType || activeDrag.pointerType,
+          replayOf: activeReplayTag,
         };
         if (activeDrag.rafId !== null) return;
         const drag = activeDrag;
@@ -1067,14 +1202,16 @@ function setupCaptureListeners(): void {
           if (activeDrag !== drag || !drag.pendingMove) return;
           const move = drag.pendingMove;
           drag.pendingMove = null;
-          sendCapture({
-            kind: 'hover',
-            fingerprint: buildFingerprint(drag.el, move.clientX, move.clientY, drag.el),
-            button: 'left',
-            clickCount: 0,
-            modifiers: move.modifiers,
-            ...buildCaptureMeta(drag.el, move.clientX, move.clientY, move.pointerType),
-          });
+          withReplayTag(move.replayOf, () =>
+            sendCapture({
+              kind: 'hover',
+              fingerprint: buildFingerprint(drag.el, move.clientX, move.clientY, drag.el),
+              button: 'left',
+              clickCount: 0,
+              modifiers: move.modifiers,
+              ...buildCaptureMeta(drag.el, move.clientX, move.clientY, move.pointerType),
+            }),
+          );
         });
       },
       { capture: true, passive: true },
@@ -1113,7 +1250,7 @@ function setupCaptureListeners(): void {
       { capture: true, passive: true },
     );
 
-    const finalizeClickCapture = (ev: MouseEvent) => {
+    const finalizeClickCapture = underEventReplayTag((ev: MouseEvent) => {
       if (handledClickEvents.has(ev)) return;
       const entry = pendingClickMeta.get(ev);
       if (!entry) return;
@@ -1140,7 +1277,7 @@ function setupCaptureListeners(): void {
         ...entry.meta,
         ...(postToggleState ? { toggleState: postToggleState } : {}),
       });
-    };
+    });
 
     win.addEventListener(
       'click',
@@ -1177,10 +1314,9 @@ function setupCaptureListeners(): void {
           }
         }
 
-        // Preserve raw ev.detail before any normalization so synthetic keyboard clicks (detail === 0)
-        // are accurately detected and suppressed when keydown already relayed Enter/Space.
         const rawDetail = ev.detail;
-        if (rawDetail === 0 && recentActivationKey) {
+        const keyboardActivatedClick = rawDetail === 0;
+        if (keyboardActivatedClick && recentActivationKey) {
           const rec = recentActivationKey;
           if (performance.now() > rec.expiresAt) {
             recentActivationKey = null;
@@ -1225,8 +1361,7 @@ function setupCaptureListeners(): void {
           modifiers,
           meta,
         });
-        // Macrotask fallback in case a target listener calls ev.stopPropagation().
-        setTimeout(() => finalizeClickCapture(ev), 0);
+        finalizeEvenIfTargetStopsPropagation(finalizeClickCapture, ev);
       },
       { capture: true, passive: true },
     );
@@ -1328,7 +1463,7 @@ function setupCaptureListeners(): void {
       }
     };
 
-    const finalizePreventDefaultKey = (ev: KeyboardEvent) => {
+    const finalizePreventDefaultKey = underEventReplayTag((ev: KeyboardEvent) => {
       const normKey = ev.key === ' ' ? 'Space' : ev.key;
       const codeKey = ev.code || normKey;
       if (pendingKeyEventsByCode.get(codeKey) === ev) {
@@ -1343,8 +1478,7 @@ function setupCaptureListeners(): void {
       handledKeyEvents.add(ev);
       pendingPreventDefaultKey.delete(ev);
       if (!ev.defaultPrevented && entry.inEditable) {
-        // Observe on TabEventBus (redacted) via dedicated channel without emitting a mirror-capture!
-        ipcRenderer.send('iron:key-observe', {
+        observeKeyWithoutMirroring({
           kind: 'keydown',
           key: entry.key,
           code: entry.code,
@@ -1370,7 +1504,7 @@ function setupCaptureListeners(): void {
         sensitive: entry.sensitive,
         ...meta,
       });
-    };
+    });
 
     win.addEventListener(
       'keydown',
@@ -1422,7 +1556,7 @@ function setupCaptureListeners(): void {
         const isTextEditable = isEditableElement(targetNode);
         if (isTextEditable && (ev.key === ' ' || ev.key === 'Space')) {
           const spaceTag = isElementNode(targetNode) ? getTagName(targetNode) : 'input';
-          ipcRenderer.send('iron:key-observe', {
+          observeKeyWithoutMirroring({
             kind: 'keydown',
             key: 'Space',
             code: ev.code || 'Space',
@@ -1442,19 +1576,14 @@ function setupCaptureListeners(): void {
         const isAlwaysRelayed = relayKeys.has(ev.key) || ev.ctrlKey || ev.metaKey || ev.altKey;
         if (!isAlwaysRelayed) {
           if (bareModifiers.has(ev.key)) return;
-          // On trusted browser events, Blink drains microtasks right after the capture listener
-          // (BEFORE target/bubble listeners like SolidJS Numpad's onKeyDown run). Inspect
-          // ev.defaultPrevented in the bubble phase (+ macrotask fallback if stopPropagation()
-          // was called). Pre-build full fingerprints only for non-editable or PIN/readOnly inputs
-          // so ordinary text typing avoids DOM walks while pre-mutation identity is preserved.
-          const shouldPrebuildFp =
+          const needsPreMutationFingerprint =
             !inEditable ||
             el.getAttribute('inputmode') === 'none' ||
             (isInputElement(el) && el.readOnly);
           pendingPreventDefaultKey.set(ev, {
             el,
-            fp: shouldPrebuildFp ? buildFingerprint(el) : null,
-            meta: shouldPrebuildFp ? buildCaptureMeta(el) : null,
+            fp: needsPreMutationFingerprint ? buildFingerprint(el) : null,
+            meta: needsPreMutationFingerprint ? buildCaptureMeta(el) : null,
             preIdent: {
               testId: el.getAttribute('data-testid') || undefined,
               id: el.getAttribute('id') || undefined,
@@ -1472,7 +1601,7 @@ function setupCaptureListeners(): void {
           });
           const pendingCodeKey = ev.code || (ev.key === ' ' ? 'Space' : ev.key);
           pendingKeyEventsByCode.set(pendingCodeKey, ev);
-          setTimeout(() => finalizePreventDefaultKey(ev), 0);
+          finalizeEvenIfTargetStopsPropagation(finalizePreventDefaultKey, ev);
           return;
         }
 
@@ -1559,6 +1688,7 @@ function setupCaptureListeners(): void {
       deltaY: number;
       clientX: number;
       clientY: number;
+      replayOf: string | undefined;
     } | null = null;
 
     win.addEventListener(
@@ -1578,6 +1708,7 @@ function setupCaptureListeners(): void {
           pendingWheel.deltaY += ev.deltaY;
           pendingWheel.clientX = ev.clientX;
           pendingWheel.clientY = ev.clientY;
+          pendingWheel.replayOf = activeReplayTag;
         } else {
           pendingWheel = {
             el,
@@ -1585,6 +1716,7 @@ function setupCaptureListeners(): void {
             deltaY: ev.deltaY,
             clientX: ev.clientX,
             clientY: ev.clientY,
+            replayOf: activeReplayTag,
           };
         }
 
@@ -1594,13 +1726,15 @@ function setupCaptureListeners(): void {
           const batch = pendingWheel;
           pendingWheel = null;
           if (!batch) return;
-          sendCapture({
-            kind: 'wheel',
-            fingerprint: buildFingerprint(batch.el, batch.clientX, batch.clientY, batch.el),
-            deltaX: batch.deltaX,
-            deltaY: batch.deltaY,
-            ...buildCaptureMeta(batch.el, batch.clientX, batch.clientY),
-          });
+          withReplayTag(batch.replayOf, () =>
+            sendCapture({
+              kind: 'wheel',
+              fingerprint: buildFingerprint(batch.el, batch.clientX, batch.clientY, batch.el),
+              deltaX: batch.deltaX,
+              deltaY: batch.deltaY,
+              ...buildCaptureMeta(batch.el, batch.clientX, batch.clientY),
+            }),
+          );
         });
       },
       { capture: true, passive: true },
@@ -1611,14 +1745,8 @@ function setupCaptureListeners(): void {
       win.addEventListener(
         'scroll',
         (ev) => {
-          // Only mirror top-level document scroll; ignore inner scrollable containers.
-          if (
-            ev.target !== document &&
-            ev.target !== document.documentElement &&
-            ev.target !== document.body
-          ) {
-            return;
-          }
+          if (!isTopDocumentScroll(ev)) return;
+          topScrollEventCount += 1;
           if (suppressScrollCapture || scrollPending) return;
           scrollPending = true;
           win.requestAnimationFrame(() => {
@@ -1627,13 +1755,15 @@ function setupCaptureListeners(): void {
             const docEl = document.documentElement;
             const maxScrollX = Math.max(0, docEl.scrollWidth - window.innerWidth);
             const maxScrollY = Math.max(0, docEl.scrollHeight - window.innerHeight);
-            sendCapture({
-              kind: 'scroll',
-              scrollX: window.scrollX,
-              scrollY: window.scrollY,
-              ratioX: maxScrollX > 0 ? window.scrollX / maxScrollX : 0,
-              ratioY: maxScrollY > 0 ? window.scrollY / maxScrollY : 0,
-            });
+            withReplayTag(replayEchoes.tokenForScroll(), () =>
+              sendCapture({
+                kind: 'scroll',
+                scrollX: window.scrollX,
+                scrollY: window.scrollY,
+                ratioX: maxScrollX > 0 ? window.scrollX / maxScrollX : 0,
+                ratioY: maxScrollY > 0 ? window.scrollY / maxScrollY : 0,
+              }),
+            );
           });
         },
         { capture: true, passive: true },
@@ -1788,6 +1918,7 @@ function setupDomQueryBridge(): void {
       },
     ) => {
       const reply = (result: unknown) => {
+        registerReplayPoint(payload.args?.replayToken, result);
         ipcRenderer.send('iron:dom-query-reply', { reqId: payload.reqId, result });
       };
 
@@ -2610,5 +2741,6 @@ if (window === window.top) {
   setupWsMuxBridge();
   setupCaptureListeners();
   setupDomQueryBridge();
+  setupReplayEchoBridge();
   setupRafMonitor();
 }
