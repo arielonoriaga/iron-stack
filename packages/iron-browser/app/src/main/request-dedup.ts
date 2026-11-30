@@ -1,3 +1,4 @@
+import { FOLLOWER_STORAGE_RESTORE, followerStorageIsolationScript } from './follower-storage-isolation';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import type { WebContents } from 'electron';
@@ -149,8 +150,10 @@ export const FOLLOWER_SHARED_STATE_ISOLATION = [
   "const db=typeof IDBDatabase!=='undefined'?IDBDatabase.prototype:null;const nd=db&&Object.getOwnPropertyDescriptor(db,'name');",
   "if(nd&&nd.get){keep(db,'name');Object.defineProperty(db,'name',{get(){const n=nd.get.call(this);return n.startsWith(P)?n.slice(P.length):n;},configurable:true});}}",
   "def(globalThis,R,()=>{undo.reverse().forEach((u)=>u());delete globalThis[R];});})();",
+  followerStorageIsolationScript(FOLLOWER_DATABASE_PREFIX),
 ].join('');
-export const FOLLOWER_SHARED_STATE_RESTORE = "globalThis.__ironFollowerRestore&&globalThis.__ironFollowerRestore();";
+export const FOLLOWER_SHARED_STATE_RESTORE =
+  "globalThis.__ironFollowerRestore&&globalThis.__ironFollowerRestore();" + FOLLOWER_STORAGE_RESTORE;
 
 interface InterceptedChildSession {
   keyScope: string;

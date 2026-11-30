@@ -105,10 +105,17 @@ interface ScenarioResult {
   panesReady: Record<Pane, boolean>;
   interact: unknown;
   paneProbes: Record<Pane, unknown>;
+  paneStatesEqual: boolean | null;
   error?: string;
 }
 
 const SUITE = { p1: 'p1', p2: 'p2', iso: 'iso' } as const;
+const PANES: readonly Pane[] = ['portrait', 'landscape'];
+const VIEWPORT_AGNOSTIC_STATE =
+  '{url:location.pathname+location.search,' +
+  'testIds:[...document.querySelectorAll("[data-testid]")].map((e)=>[e.dataset.testid,(e.textContent||"").trim()]),' +
+  'forms:[...document.querySelectorAll("input,textarea,select")].map((e)=>[e.id||e.name,e.type==="checkbox"||e.type==="radio"?e.checked:e.value]),' +
+  'session:Object.keys(sessionStorage).sort().map((k)=>[k,sessionStorage.getItem(k)])}';
 const RELOAD_FOLLOWER_PANE = 'reload-follower-pane';
 const RELOAD_AFTER_SETTLE_MS = 1000;
 const DIVERGENCE_PATH_DIGEST_HEX_CHARS = 16;
@@ -317,6 +324,14 @@ SCENARIOS.push(
   { id: 'p5wsfoo', row: 'P5b', title: 'leader: follower-only WebSocket frame, fail-open', expectedHits: 1, gesture: true, settleMs: 10000,
     suite: 'p2', expectedDivergences: 1, dedup: { mode: 'leader', follower_policy: 'fail-open' },
     page: (o) => wsPage(o, 'p5wsfoo', 'if(' + PORTRAIT + "){window.__ws.send('only-portrait');}") },
+  { id: 'p6tab', row: 'P6', title: 'leader: "open in another tab" guard over BroadcastChannel and localStorage', expectedHits: 0, gesture: false,
+    settleMs: 2500, suite: SUITE.p2, expectedDivergences: 0,
+    page: () => html('<p>p6tab</p>',
+      "const show=()=>{if(document.querySelector('[data-testid=dup-tab]'))return;const d=document.createElement('div');d.dataset.testid='dup-tab';" +
+      "d.textContent='already open in another tab';document.body.appendChild(d);};" +
+      "const bc=new BroadcastChannel('p6tab');bc.onmessage=(e)=>{window.__guardBc=true;show();if(e.data==='hello')bc.postMessage('here');};bc.postMessage('hello');" +
+      "addEventListener('storage',(e)=>{if(e.key==='p6tab-lock'){window.__guardLs=true;show();}});localStorage.setItem('p6tab-lock',String(Math.random()));" +
+      'window.__ready=true;') },
   { id: 'p3iso', row: 'P3b', title: 'leader: isolated-session dual tab, fetch POST on one click', expectedHits: 1, gesture: true, settleMs: 3000,
     suite: 'p2', session: 'isolated', expectedDivergences: 0, page: () => clickPage(postJson('/api/p3iso', '{a:1}')) },
 );
@@ -519,6 +534,12 @@ async function scenarioDivergences(ctl: ControlSocketClientApi, tabId: string, i
     .map((e) => ({ viewport: e.viewport, summary: e.summary, detail: e.detail }));
 }
 
+async function comparePaneStates(ctl: ControlSocketClientApi, tabId: string): Promise<boolean | null> {
+  const states = await Promise.all(PANES.map((pane) => evalPane(ctl, tabId, pane, VIEWPORT_AGNOSTIC_STATE).catch(() => null)));
+  if (states.some((state) => state === null)) return null;
+  return JSON.stringify(states[0]) === JSON.stringify(states[1]);
+}
+
 async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, origins: Origins, s: Scenario, dedupMode: DedupOption['mode']): Promise<ScenarioResult> {
   counter.reset();
   const dedup: DedupOption | null = s.dedup ?? (dedupMode ? { mode: dedupMode } : null);
@@ -550,9 +571,10 @@ async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, ori
     if (s.id !== 'r2') {
       for (const pane of ['portrait', 'landscape'] as const) {
         paneProbes[pane] = await evalPane(ctl, tabId, pane,
-          '{fired:window.__fired,answered:window.__answered||0,down:window.__down,guardBc:!!window.__guardBc,guardLs:!!window.__guardLs,flushed:window.__flushed||0}').catch((e) => String(e));
+          '{fired:window.__fired,answered:window.__answered||0,down:window.__down,guardBc:!!window.__guardBc,guardLs:!!window.__guardLs,flushed:window.__flushed||0,dupTabNotice:!!document.querySelector("[data-testid=dup-tab]")}').catch((e) => String(e));
       }
     }
+    const paneStatesEqual = await comparePaneStates(ctl, tabId);
     return {
       id: s.id,
       row: s.row,
@@ -570,6 +592,7 @@ async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, ori
       panesReady,
       interact,
       paneProbes,
+      paneStatesEqual,
     };
   } finally {
     await ctl.request('browser_close_tab', { tab_id: tabId }).catch(() => undefined);
@@ -590,8 +613,8 @@ function range(values: number[]): string {
 function p2Table(runs: ScenarioResult[][]): string {
   const ids = runs[0]?.map((r) => r.id) ?? [];
   const lines = [
-    '| Scenario | Row | Dedup | Expected upstream | Server hits per run | Ledger L/P upstream per run | Follower satisfied by leader per run | Blocked by policy per run | Divergence events per run (expected) | Server == expected (runs) |',
-    '|---|---|---|---|---|---|---|---|---|---|',
+    '| Scenario | Row | Dedup | Expected upstream | Server hits per run | Ledger L/P upstream per run | Follower satisfied by leader per run | Blocked by policy per run | Divergence events per run (expected) | Server == expected (runs) | Pane states equal (runs) |',
+    '|---|---|---|---|---|---|---|---|---|---|---|',
   ];
   for (const id of ids) {
     const per = runs.map((run) => run.find((r) => r.id === id)).filter((r): r is ScenarioResult => r !== undefined);
@@ -600,7 +623,8 @@ function p2Table(runs: ScenarioResult[][]): string {
     lines.push('| ' + id + ' ' + first.title + ' | ' + first.row + ' | ' + JSON.stringify(first.dedup) + ' | ' + first.expectedHits + ' | ' +
       list((r) => r.serverHits) + ' | ' + list((r) => r.ledger.landscapeUpstream + '/' + r.ledger.portraitUpstream) + ' | ' +
       list((r) => r.ledger.satisfiedByDedup) + ' | ' + list((r) => r.ledger.blockedByPolicy) + ' | ' + list((r) => r.divergences.length) + ' (' + (first.expectedDivergences ?? '-') + ') | ' +
-      per.filter((r) => r.serverHits === r.expectedHits).length + '/' + per.length + ' |');
+      per.filter((r) => r.serverHits === r.expectedHits).length + '/' + per.length + ' | ' +
+      per.filter((r) => r.paneStatesEqual === true).length + '/' + per.length + ' |');
   }
   return lines.join('\n') + '\n';
 }
@@ -654,7 +678,7 @@ try {
           ledger: { landscapeUpstream: -1, portraitUpstream: -1, sharedUpstream: -1, upstream: -1, satisfiedByDedup: -1, blockedByPolicy: -1, duplicateUpstream: -1, endpointDuplicates: -1, byTargetType: {},
             resourceTypes: {}, ledgeredViewports: 0, observedTargetTypes: [], commandFailures: {}, dedupKeyMismatches: 0 },
           ledgerMatchesServer: false, sessionMode: null, dedup: null, expectedDivergences: null, divergences: [], panesReady: { portrait: false, landscape: false }, interact: null,
-          paneProbes: { portrait: null, landscape: null }, error: err instanceof Error ? err.message : String(err),
+          paneProbes: { portrait: null, landscape: null }, paneStatesEqual: null, error: err instanceof Error ? err.message : String(err),
         }));
         results.push(result);
         console.log(JSON.stringify({ run, id: result.id, serverHits: result.serverHits, ledger: result.ledger.upstream, divergences: result.divergences.length,
