@@ -21,6 +21,9 @@ import {
 import type { HeaderMapInput } from '../shared/request-dedup-core';
 import {
   NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS,
+  CHILD_SESSION_VERDICT,
+  type ChildSessionInfo,
+  type CoordinatedDebuggerClient,
   type DebuggerParticipantHooks,
   type DebuggerTarget,
 } from './debugger-coordinator';
@@ -53,17 +56,7 @@ const AUTO_ATTACH_PAUSED_UNTIL_NETWORK_ENABLED = { autoAttach: true, waitForDebu
 const AUTO_ATTACH_OFF = { autoAttach: false, waitForDebuggerOnStart: false, flatten: true };
 const NETWORK_ENABLE_PARAMS = NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS;
 
-export interface EffectLedgerDebuggerClient {
-  isAttached(wc: DebuggerTarget): boolean;
-  ensureAttached(wc: DebuggerTarget): Promise<boolean>;
-  registerParticipant(wc: DebuggerTarget, id: string, hooks: DebuggerParticipantHooks): () => void;
-  sendCommand<R = unknown>(
-    wc: DebuggerTarget,
-    method: string,
-    params?: Record<string, unknown>,
-    sessionId?: string,
-  ): Promise<R>;
-}
+export type EffectLedgerDebuggerClient = CoordinatedDebuggerClient;
 
 export interface EffectLedgerViewport {
   tabId: string;
@@ -482,7 +475,8 @@ export class EffectLedger<T extends DebuggerTarget = WebContents> {
     const ledgered = state !== null && this.registerChildSession(state, childSessionId, targetType, targetId);
     this.countSessionEvent(`${ledgered ? 'attached' : 'declined'}:${targetType}`);
     if (pausedUntilResumed) state?.pausedChildSessions.add(childSessionId);
-    void this.prepareChildSessionThenResume(wc, state, childSessionId, ledgered, pausedUntilResumed);
+    const child = { sessionId: childSessionId, targetType: asString(targetInfo.type), targetId, url: asString(targetInfo.url) };
+    void this.prepareChildSessionThenResume(wc, state, child, ledgered, pausedUntilResumed);
   }
 
   private registerChildSession(
@@ -504,14 +498,20 @@ export class EffectLedger<T extends DebuggerTarget = WebContents> {
   private async prepareChildSessionThenResume(
     wc: T,
     state: ViewportLedgerState<T> | null,
-    childSessionId: string,
+    child: ChildSessionInfo,
     ledgered: boolean,
     pausedUntilResumed: boolean,
   ): Promise<void> {
-    if (ledgered) {
-      await this.settleWithinChildPrepareBudget(this.enableChildNetwork(wc, childSessionId));
-    }
+    const childSessionId = child.sessionId;
+    const otherParticipantsVerdict = this.coordinator.prepareChildSession?.(wc, child) ?? Promise.resolve(CHILD_SESSION_VERDICT.resume);
+    const ownNetwork = ledgered ? this.enableChildNetwork(wc, childSessionId) : Promise.resolve();
+    await this.settleWithinChildPrepareBudget(ownNetwork);
+    const verdict = await otherParticipantsVerdict.catch(() => CHILD_SESSION_VERDICT.resume);
     if (!pausedUntilResumed) return;
+    if (verdict === CHILD_SESSION_VERDICT.keepPaused) {
+      this.countSessionEvent('heldPausedByParticipant');
+      return;
+    }
     if (state && !state.pausedChildSessions.delete(childSessionId)) return;
     await this.send(wc, CDP.runIfWaitingForDebugger, {}, childSessionId);
   }

@@ -33,7 +33,28 @@ export interface DebuggerTarget {
   readonly debugger: DebuggerLike;
 }
 
+export interface CoordinatedDebuggerClient {
+  isAttached(wc: DebuggerTarget | null | undefined): boolean;
+  ensureAttached(wc: DebuggerTarget): Promise<boolean>;
+  registerParticipant(wc: DebuggerTarget, id: string, hooks: DebuggerParticipantHooks): () => void;
+  prepareChildSession?(wc: DebuggerTarget, child: ChildSessionInfo): Promise<ChildSessionVerdict>;
+  sendCommand<R = unknown>(wc: DebuggerTarget, method: string, params?: Record<string, unknown>, sessionId?: string): Promise<R>;
+}
+
+export interface ChildSessionInfo {
+  sessionId: string;
+  targetType: string;
+  targetId: string;
+  url: string;
+}
+
+const SETTLED_FULFILLED = 'fulfilled';
+
+export const CHILD_SESSION_VERDICT = { resume: 'resume', keepPaused: 'keepPaused' } as const;
+export type ChildSessionVerdict = (typeof CHILD_SESSION_VERDICT)[keyof typeof CHILD_SESSION_VERDICT];
+
 export interface DebuggerParticipantHooks {
+  prepareChildSessionWithinOwnDeadline?: (child: ChildSessionInfo) => Promise<ChildSessionVerdict | void> | ChildSessionVerdict | void;
   onDetach?: (reason: string) => void;
   onReattach?: () => Promise<void> | void;
   onMessage?: (method: string, params: unknown) => void;
@@ -203,6 +224,13 @@ export class DebuggerCoordinator {
       const cur = this.entries.get(wc.id);
       cur?.participants.delete(id);
     };
+  }
+
+  async prepareChildSession(wc: DebuggerTarget, child: ChildSessionInfo): Promise<ChildSessionVerdict> {
+    const participants = Array.from(this.entries.get(wc.id)?.participants.values() ?? []);
+    const verdicts = await Promise.allSettled(participants.map(async (p) => p.prepareChildSessionWithinOwnDeadline?.(child)));
+    const anyKeepsPaused = verdicts.some((v) => v.status === SETTLED_FULFILLED && v.value === CHILD_SESSION_VERDICT.keepPaused);
+    return anyKeepsPaused ? CHILD_SESSION_VERDICT.keepPaused : CHILD_SESSION_VERDICT.resume;
   }
 
   async sendCommand<T = unknown>(

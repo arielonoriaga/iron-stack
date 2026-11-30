@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import zlib from 'node:zlib';
 import {
+  CHILD_SESSION_VERDICT,
   DebuggerCoordinator,
   type DebuggerLike,
   type DebuggerTarget,
@@ -45,6 +46,7 @@ let nextWcId = 5000;
 interface RecordedCommand {
   method: string;
   params?: Record<string, unknown>;
+  sessionId?: string;
 }
 
 class FakeDebugger extends EventEmitter implements DebuggerLike {
@@ -93,8 +95,8 @@ class FakeDebugger extends EventEmitter implements DebuggerLike {
     });
   }
 
-  async sendCommand(method: string, params?: Record<string, unknown>): Promise<unknown> {
-    const rec: RecordedCommand = { method, params };
+  async sendCommand(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<unknown> {
+    const rec: RecordedCommand = sessionId === undefined ? { method, params } : { method, params, sessionId };
     this.commands.push(rec);
     for (let i = this.commandWaiters.length - 1; i >= 0; i -= 1) {
       const waiter = this.commandWaiters[i]!;
@@ -225,7 +227,7 @@ describe('R2 Request Dedup Core (src/shared/request-dedup-core.ts)', () => {
   });
 
   test('U-02: rejects empty, undefined, or non-API resourceType on mutations', () => {
-    for (const resourceType of [undefined, '', 'Document', 'Ping', 'Script', 'Image', 'Other']) {
+    for (const resourceType of [undefined, '', 'Script', 'Image', 'Other']) {
       const res = normalizeRequestForDedup({
         method: 'POST',
         url: 'https://example.com/api/order',
@@ -234,6 +236,24 @@ describe('R2 Request Dedup Core (src/shared/request-dedup-core.ts)', () => {
       });
       expect(res.eligible).toBe(false);
     }
+  });
+
+  test('U-02b: Document and Ping mutations are eligible under a key distinct from the same Fetch, and their GETs never are', () => {
+    const keyFor = (resourceType: string, method = 'POST', allowGet = false) =>
+      normalizeRequestForDedup({
+        method,
+        url: 'https://example.com/api/order',
+        resourceType,
+        postData: allowGet ? undefined : 'amount=10',
+        hasPostData: !allowGet,
+        requestHeaders: { 'content-type': 'application/x-www-form-urlencoded' },
+        allowGet,
+      });
+    const keys = ['Fetch', 'Document', 'Ping'].map((t) => keyFor(t));
+    expect(keys.every((k) => k.eligible)).toBe(true);
+    expect(new Set(keys.map((k) => k.key)).size).toBe(3);
+    expect(keyFor('Document', 'GET', true).eligible).toBe(false);
+    expect(keyFor('Ping', 'GET', true).eligible).toBe(false);
   });
 
   test('U-03: rejects hasPostData without string postData and disallowed request Content-Type', () => {
@@ -1792,7 +1812,7 @@ describe('P2 leader-mode replication (src/main/request-dedup.ts)', () => {
     };
     await dedup.setViewportEnabled(leader, true);
     await dedup.setViewportEnabled(follower, true);
-    return { clock, leader, follower, contexts, dedup, divergences, blocked };
+    return { clock, leader, follower, contexts, dedup, divergences, blocked, coordinator };
   }
 
   const CDP_FETCH = {
@@ -2136,6 +2156,332 @@ describe('P2 leader-mode replication (src/main/request-dedup.ts)', () => {
     expect(fulfilledBodies(follower)).toEqual([{ leaderResponse: 1 }]);
     expect(divergences).toEqual([]);
   }
+
+  const FORM_HEADERS = { 'content-type': 'application/x-www-form-urlencoded' };
+  const HTML_HEADERS = [{ name: 'Content-Type', value: 'text/html' }];
+
+  async function pausedNavigationEffect(
+    wc: FakeWebContents,
+    id: string,
+    resourceType: 'Document' | 'Ping',
+    response?: { status: number; headers: Array<{ name: string; value: string }> },
+  ): Promise<void> {
+    emitRequestPaused(wc, { requestId: id, networkId: 'n-' + id, resourceType, url: 'https://app.example.com/api/r2', postData: 'amount=10', hasPostData: true, headers: FORM_HEADERS });
+    await flushMicrotasks();
+    if (response) {
+      emitResponsePaused(wc, { requestId: id, networkId: 'n-' + id, responseStatusCode: response.status, responseHeaders: response.headers });
+      await flushMicrotasks();
+    }
+  }
+
+  test('D-01: a classic form POST reaches the server once and the follower document is the leader response', async () => {
+    const { leader, follower, divergences } = await setupLeaderRig();
+    leader.debugger.commandHandler = async (method) =>
+      method === CDP_FETCH.getResponseBody ? { body: '<p id=done>submitted</p>', base64Encoded: false } : {};
+    await pausedNavigationEffect(leader, 'l1', 'Document', { status: 200, headers: HTML_HEADERS });
+    await pausedNavigationEffect(follower, 'f1', 'Document');
+
+    expect(commandsFor(leader, CDP_FETCH.continueRequest)).toEqual(['l1']);
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    const fulfil = follower.debugger.commands.find((c) => c.method === CDP_FETCH.fulfillRequest);
+    expect(fulfil?.params?.requestId).toBe('f1');
+    expect(Buffer.from(String(fulfil?.params?.body), 'base64').toString('utf8')).toBe('<p id=done>submitted</p>');
+    expect(divergences).toEqual([]);
+  });
+
+  test('D-02: a POST-redirect-GET form answers the follower with the leader redirect so only the GET repeats', async () => {
+    const { leader, follower, divergences } = await setupLeaderRig();
+    const redirect = [{ name: 'Location', value: '/done' }];
+    await pausedNavigationEffect(leader, 'l1', 'Document', { status: 303, headers: redirect });
+    await pausedNavigationEffect(follower, 'f1', 'Document');
+
+    expect(commandsFor(leader, CDP_FETCH.getResponseBody)).toEqual([]);
+    const fulfil = follower.debugger.commands.find((c) => c.method === CDP_FETCH.fulfillRequest);
+    expect(fulfil?.params?.responseCode).toBe(303);
+    expect(fulfil?.params?.responseHeaders).toContainEqual({ name: 'Location', value: '/done' });
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(divergences).toEqual([]);
+  });
+
+  test('D-03: a beacon is sent upstream by the leader only', async () => {
+    const { leader, follower, divergences } = await setupLeaderRig();
+    await pausedNavigationEffect(leader, 'l1', 'Ping', { status: 204, headers: [] });
+    await pausedNavigationEffect(follower, 'f1', 'Ping');
+
+    expect(commandsFor(leader, CDP_FETCH.continueRequest)).toEqual(['l1']);
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual(['f1']);
+    expect(divergences).toEqual([]);
+  });
+
+  test('D-04: a follower-only form POST is blocked under fail-closed and reported', async () => {
+    const { clock, follower, divergences, blocked } = await setupLeaderRig();
+    await pausedNavigationEffect(follower, 'f1', 'Document');
+    clock.advance(8001);
+    await flushMicrotasks();
+
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(commandsFor(follower, CDP_FETCH.failRequest)).toEqual(['f1']);
+    expect(blocked.map((b) => b.networkId)).toEqual(['n-f1']);
+    expect(divergences.map((d) => d.reason)).toEqual(['no-leader-flight-by-deadline']);
+  });
+
+  test('D-05: document GETs in leader mode and every document or beacon outside it pass straight through', async () => {
+    const { leader, follower, contexts, divergences } = await setupLeaderRig();
+    emitRequestPaused(follower, { requestId: 'g1', resourceType: 'Document', method: 'GET', url: 'https://app.example.com/next' });
+    await flushMicrotasks();
+    for (const wc of [leader, follower]) {
+      const ctx = contexts.get(wc.id);
+      if (ctx) contexts.set(wc.id, { ...ctx, leaderReplication: undefined });
+    }
+    await pausedNavigationEffect(leader, 'l1', 'Document', { status: 200, headers: HTML_HEADERS });
+    await pausedNavigationEffect(follower, 'f1', 'Document');
+    await pausedNavigationEffect(follower, 'f2', 'Ping');
+
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual(['g1', 'f1', 'f2']);
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual([]);
+    expect(commandsFor(leader, CDP_FETCH.getResponseBody)).toEqual([]);
+    expect(divergences).toEqual([]);
+  });
+
+  const CDP_SETUP = {
+    fetchEnable: 'Fetch.enable',
+    fetchDisable: 'Fetch.disable',
+    bypassServiceWorker: 'Network.setBypassServiceWorker',
+    addScript: 'Page.addScriptToEvaluateOnNewDocument',
+    resume: 'Runtime.runIfWaitingForDebugger',
+  } as const;
+  const SESSION = { leaderFrame: 'S-L', followerFrame: 'S-F', leaderWorker: 'S-SW', followerWorker: 'S-SW-F' } as const;
+  const CHILD = { targetType: 'iframe', targetId: 'oopif-1', url: 'https://games.example.net/frame' };
+  const CHILD_ORIGIN = { 'content-type': 'application/json', origin: 'https://games.example.net' };
+
+  async function attachChildFrame(rigCoordinator: DebuggerCoordinator, wc: FakeWebContents, sessionId: string): Promise<void> {
+    await rigCoordinator.prepareChildSession(wc, { ...CHILD, sessionId });
+  }
+
+  function emitChildRequest(wc: FakeWebContents, sessionId: string, id: string, headers: Record<string, string> = CHILD_ORIGIN): void {
+    wc.debugger.emit('message', {}, 'Fetch.requestPaused', {
+      requestId: id,
+      networkId: 'n-' + id,
+      frameId: 'oopif-frame',
+      resourceType: 'Fetch',
+      request: { method: 'POST', url: 'https://games.example.net/api/bet', postData: '{"bet":5}', headers },
+    }, sessionId);
+  }
+
+  function emitChildResponse(wc: FakeWebContents, sessionId: string, id: string): void {
+    wc.debugger.emit('message', {}, 'Fetch.requestPaused', {
+      requestId: id,
+      networkId: 'n-' + id,
+      responseStatusCode: 200,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+    }, sessionId);
+  }
+
+  const childCommands = (wc: FakeWebContents, method: string, sessionId: string) =>
+    wc.debugger.commands.filter((c) => c.method === method && c.sessionId === sessionId).map((c) => c.params?.requestId);
+
+  test('C-01: a cross-site iframe mutation reaches the server once and the follower iframe gets the leader response', async () => {
+    const { leader, follower, divergences, coordinator } = await setupLeaderRig();
+    await attachChildFrame(coordinator, leader, SESSION.leaderFrame);
+    await attachChildFrame(coordinator, follower, SESSION.followerFrame);
+    expect(leader.debugger.commands.some((c) => c.method === CDP_SETUP.fetchEnable && c.sessionId === SESSION.leaderFrame)).toBe(true);
+
+    emitChildRequest(leader, SESSION.leaderFrame, 'l1');
+    await flushMicrotasks();
+    emitChildResponse(leader, SESSION.leaderFrame, 'l1');
+    await flushMicrotasks();
+    emitChildRequest(follower, SESSION.followerFrame, 'f1');
+    await flushMicrotasks();
+
+    expect(childCommands(leader, CDP_FETCH.continueRequest, SESSION.leaderFrame)).toEqual(['l1']);
+    expect(childCommands(follower, CDP_FETCH.continueRequest, SESSION.followerFrame)).toEqual([]);
+    expect(childCommands(follower, CDP_FETCH.fulfillRequest, SESSION.followerFrame)).toEqual(['f1']);
+    expect(divergences).toEqual([]);
+  });
+
+  test('C-02: an iframe mutation never claims a main-frame flight with the same body', async () => {
+    const { clock, leader, follower, divergences, coordinator } = await setupLeaderRig();
+    await attachChildFrame(coordinator, follower, SESSION.followerFrame);
+    emitRequestPaused(leader, { requestId: 'l1', networkId: 'n-l1', url: 'https://games.example.net/api/bet', postData: '{"bet":5}' });
+    await flushMicrotasks();
+    emitChildRequest(follower, SESSION.followerFrame, 'f1');
+    clock.advance(8001);
+    await flushMicrotasks();
+
+    expect(childCommands(follower, CDP_FETCH.fulfillRequest, SESSION.followerFrame)).toEqual([]);
+    expect(childCommands(follower, CDP_FETCH.failRequest, SESSION.followerFrame)).toEqual(['f1']);
+    expect(divergences.map((d) => d.reason)).toContain('no-leader-flight-by-deadline');
+  });
+
+  test('C-03: child frames are only intercepted in leader mode and are released when the viewport is disabled', async () => {
+    const { leader, follower, contexts, coordinator, dedup } = await setupLeaderRig();
+    await attachChildFrame(coordinator, leader, SESSION.leaderFrame);
+    await dedup.setViewportEnabled(leader, false);
+    expect(leader.debugger.commands.some((c) => c.method === CDP_SETUP.fetchDisable && c.sessionId === SESSION.leaderFrame)).toBe(true);
+
+    const ctx = contexts.get(follower.id);
+    if (ctx) contexts.set(follower.id, { ...ctx, leaderReplication: undefined });
+    await attachChildFrame(coordinator, follower, SESSION.followerFrame);
+    expect(follower.debugger.commands.some((c) => c.method === CDP_SETUP.fetchEnable && c.sessionId === SESSION.followerFrame)).toBe(false);
+  });
+
+  test('C-05: a same-process iframe mutation is matched by its frame origin like an out-of-process one', async () => {
+    const { leader, follower, divergences } = await setupLeaderRig();
+    const subframe = { requestId: '', frameId: 'same-site-frame', url: 'https://games.example.net/api/bet', postData: '{"bet":5}', headers: CHILD_ORIGIN };
+    emitRequestPaused(leader, { ...subframe, requestId: 'l1', networkId: 'n-l1' });
+    await flushMicrotasks();
+    emitResponsePaused(leader, { requestId: 'l1', networkId: 'n-l1' });
+    await flushMicrotasks();
+    emitRequestPaused(follower, { ...subframe, requestId: 'f1', networkId: 'n-f1' });
+    await flushMicrotasks();
+
+    expect(commandsFor(leader, CDP_FETCH.continueRequest)).toEqual(['l1']);
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual(['f1']);
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(divergences).toEqual([]);
+  });
+
+  test('S-01: a leader service-worker mutation answers the follower page request, which bypasses the worker', async () => {
+    const { leader, follower, divergences, coordinator } = await setupLeaderRig();
+    expect(follower.debugger.commands.some((c) => c.method === CDP_SETUP.bypassServiceWorker && c.params?.bypass === true)).toBe(true);
+    expect(follower.debugger.commands.some((c) => c.method === CDP_SETUP.addScript)).toBe(true);
+    expect(leader.debugger.commands.some((c) => c.method === CDP_SETUP.bypassServiceWorker)).toBe(false);
+
+    await coordinator.prepareChildSession(leader, { sessionId: SESSION.leaderWorker, targetType: 'service_worker', targetId: 'sw-1', url: 'https://app.example.com/sw.js' });
+    await coordinator.prepareChildSession(follower, { sessionId: SESSION.followerWorker, targetType: 'service_worker', targetId: 'sw-1', url: 'https://app.example.com/sw.js' });
+    expect(follower.debugger.commands.some((c) => c.method === CDP_SETUP.fetchEnable && c.sessionId === SESSION.followerWorker)).toBe(false);
+
+    const swHeaders = { 'content-type': 'application/json', origin: 'https://app.example.com' };
+    leader.debugger.emit('message', {}, 'Fetch.requestPaused', {
+      requestId: 'l1', networkId: 'n-l1', frameId: 'sw', resourceType: 'Fetch',
+      request: { method: 'POST', url: 'https://app.example.com/api/bet', postData: '{"bet":10}', headers: swHeaders },
+    }, SESSION.leaderWorker);
+    await flushMicrotasks();
+    emitChildResponse(leader, SESSION.leaderWorker, 'l1');
+    await flushMicrotasks();
+    emitRequestPaused(follower, { requestId: 'f1', networkId: 'n-f1', postData: '{"bet":10}', headers: swHeaders });
+    await flushMicrotasks();
+
+    expect(childCommands(leader, CDP_FETCH.continueRequest, SESSION.leaderWorker)).toEqual(['l1']);
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual(['f1']);
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(divergences).toEqual([]);
+  });
+
+  test('S-02: disabling the follower restores its service worker', async () => {
+    const { follower, dedup } = await setupLeaderRig();
+    await dedup.setViewportEnabled(follower, false);
+    expect(follower.debugger.commands.some((c) => c.method === CDP_SETUP.bypassServiceWorker && c.params?.bypass === false)).toBe(true);
+  });
+
+  test('R-01: a disable/enable cycle re-intercepts child frames that are still attached', async () => {
+    const { leader, follower, coordinator, dedup } = await setupLeaderRig();
+    await attachChildFrame(coordinator, leader, SESSION.leaderFrame);
+    await dedup.setViewportEnabled(leader, false);
+    await dedup.setViewportEnabled(leader, true);
+    const leaderChild = leader.debugger.commands.filter((c) => c.sessionId === SESSION.leaderFrame).map((c) => c.method);
+    expect(leaderChild).toEqual([CDP_SETUP.fetchEnable, CDP_SETUP.fetchDisable, CDP_SETUP.fetchEnable]);
+
+    await dedup.setViewportEnabled(follower, false);
+    const enabling = dedup.setViewportEnabled(follower, true);
+    await attachChildFrame(coordinator, follower, SESSION.followerFrame);
+    await enabling;
+    expect(follower.debugger.commands.some((c) => c.method === CDP_SETUP.fetchEnable && c.sessionId === SESSION.followerFrame)).toBe(true);
+  });
+
+  test('R-02: a follower child that cannot be intercepted stays paused under fail-closed and is reported', async () => {
+    for (const followerPolicy of [FOLLOWER_POLICY.failClosed, FOLLOWER_POLICY.failOpen]) {
+      const { follower, coordinator, divergences } = await setupLeaderRig({ followerPolicy });
+      follower.debugger.commandHandler = async (method) => {
+        if (method === CDP_SETUP.fetchEnable && follower.debugger.commands.at(-1)?.sessionId) throw new Error('target closed');
+        return {};
+      };
+      const verdict = await coordinator.prepareChildSession(follower, { ...CHILD, sessionId: SESSION.followerFrame });
+      expect(verdict).toBe(followerPolicy === FOLLOWER_POLICY.failClosed ? CHILD_SESSION_VERDICT.keepPaused : CHILD_SESSION_VERDICT.resume);
+      expect(divergences.map((d) => d.reason)).toEqual(['follower-child-uninstrumented']);
+    }
+  });
+
+  test('R-03: a child Fetch.enable that lands after the viewport is disabled is undone', async () => {
+    const { leader, coordinator, dedup } = await setupLeaderRig();
+    let release!: () => void;
+    leader.debugger.commandHandler = (method) =>
+      method === CDP_SETUP.fetchEnable && leader.debugger.commands.at(-1)?.sessionId === SESSION.leaderFrame
+        ? new Promise((resolve) => { release = () => resolve({}); })
+        : {};
+    const preparing = attachChildFrame(coordinator, leader, SESSION.leaderFrame);
+    await flushMicrotasks();
+    await dedup.setViewportEnabled(leader, false);
+    release();
+    await preparing;
+    const leaderChild = leader.debugger.commands.filter((c) => c.sessionId === SESSION.leaderFrame).map((c) => c.method);
+    expect(leaderChild).toEqual([CDP_SETUP.fetchEnable, CDP_SETUP.fetchDisable]);
+  });
+
+  test('R-04: follower child frames are isolated from the service worker and restored on disable', async () => {
+    const { follower, coordinator, dedup } = await setupLeaderRig();
+    await attachChildFrame(coordinator, follower, SESSION.followerFrame);
+    const childMethods = () => follower.debugger.commands.filter((c) => c.sessionId === SESSION.followerFrame);
+    expect(childMethods().some((c) => c.method === CDP_SETUP.bypassServiceWorker && c.params?.bypass === true)).toBe(true);
+    expect(childMethods().some((c) => c.method === CDP_SETUP.addScript)).toBe(true);
+    await dedup.setViewportEnabled(follower, false);
+    expect(childMethods().some((c) => c.method === CDP_SETUP.bypassServiceWorker && c.params?.bypass === false)).toBe(true);
+  });
+
+  test('R-05: destroying the leader releases its service-worker interception so the next leader can take it', async () => {
+    const { leader, coordinator, dedup } = await setupLeaderRig();
+    const worker = { sessionId: SESSION.leaderWorker, targetType: 'service_worker', targetId: 'sw-1', url: 'https://app.example.com/sw.js' };
+    await coordinator.prepareChildSession(leader, worker);
+    dedup.disposeWebContents(leader.id);
+    const internals = dedup as unknown as { serviceWorkerInterceptorByTargetId: Map<string, unknown> };
+    expect(internals.serviceWorkerInterceptorByTargetId.size).toBe(0);
+  });
+
+  test('H-01: a follower child kept paused is resumed when dedup is turned off', async () => {
+    const { follower, coordinator, dedup } = await setupLeaderRig();
+    follower.debugger.commandHandler = async (method) => {
+      if (method === CDP_SETUP.fetchEnable && follower.debugger.commands.at(-1)?.sessionId) throw new Error('target closed');
+      return {};
+    };
+    const verdict = await coordinator.prepareChildSession(follower, { ...CHILD, sessionId: SESSION.followerFrame });
+    expect(verdict).toBe(CHILD_SESSION_VERDICT.keepPaused);
+    await dedup.setViewportEnabled(follower, false);
+    const resumed = follower.debugger.commands.filter((c) => c.method === CDP_SETUP.resume && c.sessionId === SESSION.followerFrame);
+    expect(resumed).toHaveLength(1);
+  });
+
+  test('H-02: a follower child whose isolation step hangs is kept paused and reported at the prepare deadline', async () => {
+    const { clock, follower, coordinator, divergences } = await setupLeaderRig();
+    follower.debugger.commandHandler = (method) =>
+      method === CDP_SETUP.addScript && follower.debugger.commands.at(-1)?.sessionId ? new Promise(() => undefined) : {};
+    const preparing = coordinator.prepareChildSession(follower, { ...CHILD, sessionId: SESSION.followerFrame });
+    await flushMicrotasks();
+    clock.advance(1501);
+    expect(await preparing).toBe(CHILD_SESSION_VERDICT.keepPaused);
+    expect(divergences.map((d) => d.reason)).toEqual(['follower-child-uninstrumented']);
+  });
+
+  test('H-03: overlapping interceptions of one child isolate it once', async () => {
+    const { follower, coordinator, dedup } = await setupLeaderRig();
+    await dedup.setViewportEnabled(follower, false);
+    const enabling = dedup.setViewportEnabled(follower, true);
+    const preparing = attachChildFrame(coordinator, follower, SESSION.followerFrame);
+    await Promise.all([enabling, preparing]);
+    const isolations = follower.debugger.commands.filter((c) => c.method === CDP_SETUP.addScript && c.sessionId === SESSION.followerFrame);
+    expect(isolations).toHaveLength(1);
+  });
+
+  test('C-04: a follower iframe mutation without an Origin header is blocked under fail-closed, never sent', async () => {
+    const { follower, divergences, coordinator } = await setupLeaderRig();
+    await attachChildFrame(coordinator, follower, SESSION.followerFrame);
+    emitChildRequest(follower, SESSION.followerFrame, 'f1', { 'content-type': 'application/json' });
+    await flushMicrotasks();
+
+    expect(childCommands(follower, CDP_FETCH.continueRequest, SESSION.followerFrame)).toEqual([]);
+    expect(childCommands(follower, CDP_FETCH.failRequest, SESSION.followerFrame)).toEqual(['f1']);
+    expect(divergences.map((d) => d.reason)).toEqual(['follower-uninstrumented']);
+  });
 
   test('P-01: a mirrored navigation whose follower commits 3.5 s after the leader keeps the load-time flight', async () => {
     for (const followerPolicy of Object.values(FOLLOWER_POLICY)) {

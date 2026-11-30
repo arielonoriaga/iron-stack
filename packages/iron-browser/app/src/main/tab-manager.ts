@@ -1809,7 +1809,7 @@ export class TabManager implements MirrorViewportLookup {
       !this.disposed &&
       !tab.sleeping &&
       tab.mode === 'dual' &&
-      tab.session === 'shared' &&
+      (tab.session === 'shared' || tab.dedupReplication.mode === DEDUP_MODE.leader) &&
       tab.mirror === true &&
       tab.dedup === true
     );

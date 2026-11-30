@@ -286,7 +286,14 @@ SCENARIOS.push(
   { id: 'p2thr', row: 'P2h', title: 'leader: mirrored navigation, follower document served 3.5 s late, load-time POST', expectedHits: 1, gesture: true,
     settleMs: 12000, suite: 'p2', expectedDivergences: 0,
     page: () => clickPage('if(!' + PORTRAIT + "){location.href='" + THROTTLED_LOAD_PATH + "';}") },
+  { id: 'p2prg', row: 'P3a', title: 'leader: classic form POST answered 303 then GET (post-redirect-get)', expectedHits: 1, gesture: true,
+    settleMs: 4000, suite: 'p2', expectedDivergences: 0,
+    page: () => html('<form method=post action=' + PRG_ENDPOINT + '><input type=hidden name=q value=1><button id=go>go</button></form>', 'window.__ready=true;') },
+  { id: 'p3iso', row: 'P3b', title: 'leader: isolated-session dual tab, fetch POST on one click', expectedHits: 1, gesture: true, settleMs: 3000,
+    suite: 'p2', session: 'isolated', expectedDivergences: 0, page: () => clickPage(postJson('/api/p3iso', '{a:1}')) },
 );
+
+const PRG_ENDPOINT = '/api/p2prg';
 
 const WORKER_R6A = "onmessage=()=>{" + postJson('/api/r6a', '{a:1}') + "};postMessage('up');";
 const SW_R6B = "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',(e)=>e.waitUntil(self.clients.claim()));" +
@@ -353,6 +360,7 @@ async function respondToMutation(counter: HitCounter, req: Request, url: URL, no
   await sleep(DELAY_MS_BY_ENDPOINT.get(p) ?? 0);
   const redirect = redirectFirstHop(url, noStore);
   if (redirect) return redirect;
+  if (p === PRG_ENDPOINT) return new Response(null, { status: 303, headers: { location: '/idle', ...noStore } });
   if (p === '/api/r2') return new Response(html('<p id=done>submitted</p>'), { headers: { 'content-type': 'text/html', ...noStore } });
   return Response.json({ ok: true }, { headers: noStore });
 }

@@ -30,6 +30,9 @@ export const VOLATILE_QUERY_KEYS = new Set([
 
 export const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 export const API_RESOURCE_TYPES = new Set(['XHR', 'Fetch']);
+export const NAVIGATION_EFFECT_RESOURCE_TYPES = new Set(['Document', 'Ping']);
+const LOCATION_HEADER = 'location';
+const DEDUP_RESOURCE_TYPES = new Set([...API_RESOURCE_TYPES, ...NAVIGATION_EFFECT_RESOURCE_TYPES]);
 
 export const DISCRIMINATING_REQUEST_HEADERS = [
   'accept',
@@ -427,8 +430,11 @@ export function normalizeRequestForDedup(input: {
   const isMutation = MUTATION_METHODS.has(method);
   const resourceType = input.resourceType ?? '';
 
-  if (!API_RESOURCE_TYPES.has(resourceType)) {
+  if (!DEDUP_RESOURCE_TYPES.has(resourceType)) {
     return { eligible: false, key: '', isMutation, volatileValues: createNullRecord<string>() };
+  }
+  if (NAVIGATION_EFFECT_RESOURCE_TYPES.has(resourceType) && !isMutation) {
+    return { eligible: false, key: '', isMutation: false, volatileValues: createNullRecord<string>() };
   }
   if (!isMutation && !(input.allowGet === true && method === 'GET')) {
     return { eligible: false, key: '', isMutation: false, volatileValues: createNullRecord<string>() };
@@ -513,7 +519,8 @@ export function normalizeRequestForDedup(input: {
     }
   }
 
-  const key = `${method} ${parsed.origin}${parsed.pathname}${canonicalQuery ? `?${canonicalQuery}` : ''} ${canonicalBody}`;
+  const resourceClass = NAVIGATION_EFFECT_RESOURCE_TYPES.has(resourceType) ? `${resourceType} ` : '';
+  const key = `${resourceClass}${method} ${parsed.origin}${parsed.pathname}${canonicalQuery ? `?${canonicalQuery}` : ''} ${canonicalBody}`;
   return {
     eligible: true,
     key,
@@ -645,6 +652,14 @@ export function isCacheableDedupStatus(status: number): boolean {
 }
 
 export const isCacheableResponseStatus = isCacheableDedupStatus;
+
+export function isRedirectWithLocation(
+  status: number,
+  headers: ReadonlyArray<{ name: string; value: string }>,
+): boolean {
+  if (status < 300 || status > 399 || status === 304) return false;
+  return headers.some((h) => h.name.toLowerCase() === LOCATION_HEADER && h.value.length > 0);
+}
 
 export function shouldSkipResponseBodyFetch(status: number): boolean {
   return status === 204 || status === 205 || status === 304 || (status >= 300 && status <= 399);

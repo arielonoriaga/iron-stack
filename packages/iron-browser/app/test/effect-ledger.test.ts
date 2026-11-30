@@ -4,6 +4,7 @@ import {
   DebuggerCoordinator,
   type DebuggerLike,
   type DebuggerTarget,
+  CHILD_SESSION_VERDICT,
 } from '../src/main/debugger-coordinator';
 import { EffectLedger } from '../src/main/effect-ledger';
 import { RequestDedupMiddleware, type DedupViewportContext } from '../src/main/request-dedup';
@@ -698,6 +699,48 @@ describe('EffectLedger privacy, bounds and liveness', () => {
     await ledger.syncViewport(landscape, false);
     expect(internals.viewports.get(landscape.id)!.targetIdBySession.size).toBe(0);
     expect(internals.attachedSessionsByTargetId.size).toBe(0);
+  });
+
+  test('every participant prepares a paused child before it is resumed, even a child the ledger declines', async () => {
+    const FRAME_SESSION = 'S-frame';
+    const coordinator = new DebuggerCoordinator();
+    const wc = new LedgerFakeWebContents();
+    const prepared: string[] = [];
+    coordinator.registerParticipant(wc, 'interceptor', {
+      prepareChildSessionWithinOwnDeadline: async (child) => {
+        await coordinator.sendCommand(wc, 'Fetch.enable', {}, child.sessionId);
+        prepared.push(child.sessionId + ':' + child.targetType + ':' + child.url);
+      },
+    });
+    const ledger = new EffectLedger<LedgerFakeWebContents>(coordinator, {
+      resolveViewport: () => ({ tabId: 'tab-1', pane: 'landscape' }),
+    });
+    await ledger.syncViewport(wc, true);
+    wc.cdp('Target.attachedToTarget', {
+      sessionId: FRAME_SESSION,
+      targetInfo: { type: 'iframe', targetId: 'T-1', url: 'https://games.example.net/f' },
+      waitingForDebugger: true,
+    });
+    await settle();
+    expect(prepared).toEqual([FRAME_SESSION + ':iframe:https://games.example.net/f']);
+    const childMethods = wc.debugger.commands.filter((c) => c.sessionId === FRAME_SESSION).map((c) => c.method);
+    expect(childMethods.indexOf('Fetch.enable')).toBeLessThan(childMethods.indexOf('Runtime.runIfWaitingForDebugger'));
+  });
+
+  test('a child a participant keeps paused is not resumed until the ledger is disabled', async () => {
+    const HELD_SESSION = 'S-held';
+    const RESUME_CHILD = 'Runtime.runIfWaitingForDebugger';
+    const coordinator = new DebuggerCoordinator();
+    const wc = new LedgerFakeWebContents();
+    coordinator.registerParticipant(wc, 'interceptor', { prepareChildSessionWithinOwnDeadline: () => CHILD_SESSION_VERDICT.keepPaused });
+    const ledger = new EffectLedger<LedgerFakeWebContents>(coordinator, { resolveViewport: () => ({ tabId: 'tab-1', pane: 'portrait' }) });
+    await ledger.syncViewport(wc, true);
+    wc.cdp('Target.attachedToTarget', { sessionId: HELD_SESSION, targetInfo: { type: 'iframe', targetId: 'T-1' }, waitingForDebugger: true });
+    await settle();
+    const resumes = () => wc.debugger.commands.filter((c) => c.sessionId === HELD_SESSION && c.method === RESUME_CHILD);
+    expect(resumes()).toHaveLength(0);
+    await ledger.syncViewport(wc, false);
+    expect(resumes()).toHaveLength(1);
   });
 
   test('a child whose Network.enable never settles is still resumed after the prepare budget', async () => {

@@ -8,6 +8,8 @@ import {
   hasBinaryOrLossyPostData,
   isCacheableDedupStatus,
   isJsonContentType,
+  isRedirectWithLocation,
+  NAVIGATION_EFFECT_RESOURCE_TYPES,
   isStreamContentType,
   MAX_BODY_BYTES,
   MUTATION_METHODS,
@@ -19,10 +21,14 @@ import {
   sanitizeReplayHeaders,
   shouldSkipResponseBodyFetch,
   type HeaderMapInput,
+  type NormalizedDedupRequest,
 } from '../shared/request-dedup-core';
 import {
   NETWORK_ENABLE_PARAMS_IDENTICAL_FOR_EVERY_PARTICIPANT_SINCE_LAST_CALL_WINS,
-  type DebuggerParticipantHooks,
+  CHILD_SESSION_VERDICT,
+  type ChildSessionInfo,
+  type ChildSessionVerdict,
+  type CoordinatedDebuggerClient,
   type DebuggerTarget,
 } from './debugger-coordinator';
 import {
@@ -43,6 +49,99 @@ export const LEADER_FLIGHT_MAX_LIFETIME_MS = 300_000;
 export const MAX_FOLLOWER_WAITERS_PER_TAB = MAX_TOTAL_SLOTS;
 export const MAX_TRACKED_LEADER_KEYS = 256;
 const BLOCKED_BY_CLIENT = 'BlockedByClient';
+const CHILD_SESSION_DETACHED = 'Target.detachedFromTarget';
+const CDP = {
+  fetchRequestPaused: 'Fetch.requestPaused',
+  fetchContinueRequest: 'Fetch.continueRequest',
+  fetchDisable: 'Fetch.disable',
+  fetchEnable: 'Fetch.enable',
+  setBypassServiceWorker: 'Network.setBypassServiceWorker',
+  addScriptOnNewDocument: 'Page.addScriptToEvaluateOnNewDocument',
+  removeScriptOnNewDocument: 'Page.removeScriptToEvaluateOnNewDocument',
+  runtimeEvaluate: 'Runtime.evaluate',
+  runIfWaitingForDebugger: 'Runtime.runIfWaitingForDebugger',
+  networkLoadingFailed: 'Network.loadingFailed',
+} as const;
+const DOCUMENT_RESOURCE_TYPE = 'Document';
+const ORIGIN_HEADER = 'origin';
+const requestMayAlreadyBeClosed = (): void => undefined;
+const tolerateDetachWhileDisabling = (): void => undefined;
+
+interface PausedDedupRequest {
+  method: string;
+  url: string;
+  resourceType: string;
+  networkId: string;
+  requestHeaders: HeaderMapInput | undefined;
+  normalized: NormalizedDedupRequest;
+  headerDigest: string;
+}
+
+function normalizePausedRequest(requestId: string, params: Record<string, unknown>): PausedDedupRequest | null {
+  const req = (params.request ?? {}) as Record<string, unknown>;
+  const hasPostData = req.hasPostData === true;
+  if (hasPostData && hasNonTextPostDataEntries(req.postDataEntries)) return null;
+  const method = typeof req.method === 'string' ? req.method : 'GET';
+  const url = typeof req.url === 'string' ? req.url : '';
+  const resourceType = typeof params.resourceType === 'string' ? params.resourceType : '';
+  const requestHeaders = extractRequestHeaders(req.headers);
+  const normalized = normalizeRequestForDedup({
+    method,
+    url,
+    resourceType,
+    postData: req.postData as string | undefined,
+    hasPostData,
+    requestHeaders,
+  });
+  if (!normalized.eligible) return null;
+  return {
+    method,
+    url,
+    resourceType,
+    networkId: typeof params.networkId === 'string' ? params.networkId : requestId,
+    requestHeaders,
+    normalized,
+    headerDigest: crypto.createHash('sha256').update(canonicalizeDiscriminatingHeaders(requestHeaders)).digest('hex'),
+  };
+}
+
+function entryFor<K, V>(map: Map<K, V>, key: K, create: () => V): V {
+  const existing = map.get(key);
+  if (existing !== undefined) return existing;
+  const created = create();
+  map.set(key, created);
+  return created;
+}
+
+function runIgnoringCleanupFailure(cleanup: () => void): void {
+  try {
+    cleanup();
+  } catch {
+    return;
+  }
+}
+const SUBFRAME_ORIGIN_PREFIX = 'subframe:';
+const CHILD_PREPARE_DEADLINE_MS = 1500;
+const SERVICE_WORKER_TARGET = 'service_worker';
+const CHILD_KEY_SCOPE_BY_TARGET_TYPE: ReadonlyMap<string, string> = new Map([
+  ['iframe', SUBFRAME_ORIGIN_PREFIX],
+  [SERVICE_WORKER_TARGET, ''],
+]);
+const FOLLOWER_SERVICE_WORKER_MESSAGES_DROPPED =
+  "(()=>{if(typeof ServiceWorker==='undefined')return;Object.defineProperty(ServiceWorker.prototype,'postMessage',{value:function postMessage(){},configurable:true,writable:true});})();";
+
+interface InterceptedChildSession {
+  keyScope: string;
+  targetId: string;
+  serviceWorkerIsolation: { script: string | null } | null;
+}
+
+function requestOriginHeader(headers: HeaderMapInput | undefined): string {
+  const pairs = Array.isArray(headers)
+    ? headers.map((h) => [h.name, h.value] as const)
+    : Object.entries((headers ?? {}) as Record<string, string>);
+  return pairs.find(([name]) => name.toLowerCase() === ORIGIN_HEADER)?.[1] ?? '';
+}
 const LEADER_OUTCOME_UNKNOWN = 'Failed';
 
 const fatalUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
@@ -88,20 +187,7 @@ function hasNonTextPostDataEntries(entries: unknown): boolean {
   }
 }
 
-export interface DebuggerClient {
-  isAttached(wc: DebuggerTarget | null | undefined): boolean;
-  ensureAttached(wc: DebuggerTarget): Promise<boolean>;
-  registerParticipant(
-    wc: DebuggerTarget,
-    id: string,
-    hooks: DebuggerParticipantHooks,
-  ): () => void;
-  sendCommand<T = unknown>(
-    wc: DebuggerTarget,
-    method: string,
-    params?: Record<string, unknown>,
-  ): Promise<T>;
-}
+export type DebuggerClient = CoordinatedDebuggerClient;
 
 export const FOLLOWER_POLICY = { failClosed: 'fail-closed', failOpen: 'fail-open' } as const;
 export type FollowerDeadlinePolicy = (typeof FOLLOWER_POLICY)[keyof typeof FOLLOWER_POLICY];
@@ -119,6 +205,7 @@ export type DivergenceReason =
   | 'leader-outcome-not-mirrorable'
   | 'leader-flight-unclaimed'
   | 'follower-uninstrumented'
+  | 'follower-child-uninstrumented'
   | 'replication-disabled'
   | 'replay-failed';
 
@@ -178,6 +265,7 @@ interface DedupSlot {
   initiatorOrigin: string;
   volatileValues: Record<string, string>;
   isMutation: boolean;
+  mirrorsRedirect: boolean;
   createdAt: number;
   expiresAt: number;
   promise: Promise<BufferedResponse>;
@@ -190,6 +278,23 @@ interface DedupSlot {
   networkKey: string;
   retainMs: number;
   mirrorsErrorStatus: boolean;
+}
+
+export interface FetchPort<T> {
+  wc: T;
+  sessionId?: string;
+}
+
+interface LeaderModeRequest {
+  requestId: string;
+  networkId: string;
+  tabId: string;
+  cacheKey: string;
+  pageOrigin: string;
+  method: string;
+  url: string;
+  resourceType: string;
+  normalized: NormalizedDedupRequest;
 }
 
 interface SlotLifetime {
@@ -225,16 +330,11 @@ const FAIL_RESPONSE: BufferedResponse = {
 const networkFailure = (networkErrorReason: string): BufferedResponse => ({ ...FAIL_RESPONSE, networkErrorReason });
 const isMirrorableErrorStatus = (status: number): boolean => status >= 400 && status <= 599;
 
-const FETCH_PATTERNS = [
-  { urlPattern: 'http://*', resourceType: 'XHR', requestStage: 'Request' },
-  { urlPattern: 'https://*', resourceType: 'XHR', requestStage: 'Request' },
-  { urlPattern: 'http://*', resourceType: 'Fetch', requestStage: 'Request' },
-  { urlPattern: 'https://*', resourceType: 'Fetch', requestStage: 'Request' },
-  { urlPattern: 'http://*', resourceType: 'XHR', requestStage: 'Response' },
-  { urlPattern: 'https://*', resourceType: 'XHR', requestStage: 'Response' },
-  { urlPattern: 'http://*', resourceType: 'Fetch', requestStage: 'Response' },
-  { urlPattern: 'https://*', resourceType: 'Fetch', requestStage: 'Response' },
-];
+const FETCH_PATTERNS = ['XHR', 'Fetch', 'Document', 'Ping'].flatMap((resourceType) =>
+  ['Request', 'Response'].flatMap((requestStage) =>
+    ['http://*', 'https://*'].map((urlPattern) => ({ urlPattern, resourceType, requestStage })),
+  ),
+);
 
 function extractRequestHeaders(raw: unknown): HeaderMapInput | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -398,6 +498,12 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   private readonly enableLocks = new Map<number, Promise<void>>();
   private readonly mainFrameIdByWcId = new Map<number, string>();
   private readonly participantUnsubs = new Map<number, () => void>();
+  private readonly fetchEnabledChildSessionsByWcId = new Map<number, Map<string, InterceptedChildSession>>();
+  private readonly childSessionsByWcId = new Map<number, Map<string, ChildSessionInfo>>();
+  private readonly childInterceptionsInFlight = new Map<string, Promise<ChildSessionVerdict>>();
+  private readonly heldChildSessionsByWcId = new Map<number, Set<string>>();
+  private readonly serviceWorkerInterceptorByTargetId = new Map<string, { wcId: number; sessionId: string }>();
+  private readonly followerServiceWorkerScriptByWcId = new Map<number, string>();
   private readonly slotsByKey = new Map<string, DedupSlot[]>();
   private readonly allSlots = new Set<DedupSlot>();
   private readonly inFlightByNetworkKey = new Map<string, DedupSlot>();
@@ -472,17 +578,15 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     const unsub = this.participantUnsubs.get(wcId);
     if (unsub) {
       this.participantUnsubs.delete(wcId);
-      try {
-        unsub();
-      } catch {
-        // Ignore cleanup errors.
-      }
+      runIgnoringCleanupFailure(unsub);
     }
     this.desiredEnabledByWcId.delete(wcId);
     this.enabledWcIds.delete(wcId);
     this.fetchEnabledWcIds.delete(wcId);
     this.mainFrameIdByWcId.delete(wcId);
     this.enableLocks.delete(wcId);
+    this.forgetAllChildSessions(wcId);
+    this.followerServiceWorkerScriptByWcId.delete(wcId);
     this.failOpenWebContentsSlots(wcId);
   }
 
@@ -560,16 +664,22 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   private ensureParticipant(wc: T): void {
     if (this.participantUnsubs.has(wc.id) || wc.isDestroyed()) return;
     const unsub = this.coordinator.registerParticipant(wc, 'request-dedup', {
+      prepareChildSessionWithinOwnDeadline: (child) => this.interceptLeaderModeChildSession(wc, child),
+      onChildSessionMessage: (method, params, sessionId) => this.handleChildSessionMessage(wc, sessionId, method, params),
       onMessage: (method, params) => {
-        if (method === 'Fetch.requestPaused') {
-          void this.handleRequestPaused(wc, (params ?? {}) as Record<string, unknown>);
+        if (method === CHILD_SESSION_DETACHED) {
+          this.forgetChildSession(wc.id, (params ?? {}) as Record<string, unknown>);
+        } else if (method === 'Fetch.requestPaused') {
+          void this.handleRequestPaused({ wc }, (params ?? {}) as Record<string, unknown>);
         } else if (method === 'Network.loadingFailed') {
-          this.handleLoadingFailed(wc.id, (params ?? {}) as Record<string, unknown>);
+          this.handleLoadingFailed({ wc }, (params ?? {}) as Record<string, unknown>);
         } else if (method === 'Page.frameNavigated') {
           this.handleFrameNavigated(wc.id, (params ?? {}) as Record<string, unknown>);
         }
       },
       onDetach: () => {
+        this.forgetAllChildSessions(wc.id);
+        this.followerServiceWorkerScriptByWcId.delete(wc.id);
         this.enabledWcIds.delete(wc.id);
         this.fetchEnabledWcIds.delete(wc.id);
         this.mainFrameIdByWcId.delete(wc.id);
@@ -588,6 +698,161 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       },
     });
     this.participantUnsubs.set(wc.id, unsub);
+  }
+
+  private async interceptLeaderModeChildSession(wc: T, child: ChildSessionInfo): Promise<ChildSessionVerdict> {
+    if (!CHILD_KEY_SCOPE_BY_TARGET_TYPE.has(child.targetType)) return CHILD_SESSION_VERDICT.resume;
+    this.rememberChildSession(wc.id, child);
+    const verdict = await this.interceptChildOnce(wc, child);
+    if (verdict === CHILD_SESSION_VERDICT.keepPaused) this.holdChildSession(wc.id, child.sessionId);
+    return verdict;
+  }
+
+  private interceptChildOnce(wc: T, child: ChildSessionInfo): Promise<ChildSessionVerdict> {
+    const key = `${wc.id}:${child.sessionId}`;
+    const inFlight = this.childInterceptionsInFlight.get(key);
+    if (inFlight) return inFlight;
+    const fallback = (): ChildSessionVerdict => {
+      const replication = this.wantsLeaderModeInterception(wc)?.leaderReplication;
+      return replication ? this.verdictForUninstrumentedChild(wc, replication, child) : CHILD_SESSION_VERDICT.resume;
+    };
+    let timer: SlotTimer | null = null;
+    const deadline = new Promise<ChildSessionVerdict>((resolve) => {
+      timer = this.clock.schedule(() => resolve(fallback()), CHILD_PREPARE_DEADLINE_MS);
+    });
+    const attempt = this.interceptChildIfLeaderMode(wc, child).catch(fallback);
+    const settled = Promise.race([attempt, deadline]).finally(() => {
+      if (timer) this.clock.cancel(timer);
+      this.childInterceptionsInFlight.delete(key);
+    });
+    this.childInterceptionsInFlight.set(key, settled);
+    return settled;
+  }
+
+  private holdChildSession(wcId: number, sessionId: string): void {
+    entryFor(this.heldChildSessionsByWcId, wcId, () => new Set()).add(sessionId);
+  }
+
+  private async releaseHeldChildSessions(wc: T): Promise<void> {
+    const held = this.heldChildSessionsByWcId.get(wc.id);
+    this.heldChildSessionsByWcId.delete(wc.id);
+    if (!held || wc.isDestroyed() || !this.coordinator.isAttached(wc)) return;
+    await Promise.allSettled(
+      Array.from(held, (sessionId) => this.coordinator.sendCommand(wc, CDP.runIfWaitingForDebugger, {}, sessionId)),
+    );
+  }
+
+  private rememberChildSession(wcId: number, child: ChildSessionInfo): void {
+    entryFor(this.childSessionsByWcId, wcId, () => new Map()).set(child.sessionId, child);
+  }
+
+  private async interceptRememberedChildren(wc: T): Promise<void> {
+    const intercepted = this.fetchEnabledChildSessionsByWcId.get(wc.id);
+    const pending = Array.from(this.childSessionsByWcId.get(wc.id)?.values() ?? []).filter((c) => !intercepted?.has(c.sessionId));
+    await Promise.allSettled(pending.map((child) => this.interceptChildOnce(wc, child)));
+  }
+
+  private wantsLeaderModeInterception(wc: T): DedupViewportContext<T> | null {
+    const ctx = wc.isDestroyed() ? null : this.options.resolveViewportContext(wc.id);
+    const wanted = ctx?.active === true && ctx.leaderReplication !== undefined && this.desiredEnabledByWcId.get(wc.id) === true;
+    return wanted ? ctx : null;
+  }
+
+  private async interceptChildIfLeaderMode(wc: T, child: ChildSessionInfo): Promise<ChildSessionVerdict> {
+    const replication = this.wantsLeaderModeInterception(wc)?.leaderReplication;
+    const keyScope = CHILD_KEY_SCOPE_BY_TARGET_TYPE.get(child.targetType);
+    if (!replication || keyScope === undefined) return CHILD_SESSION_VERDICT.resume;
+    const isServiceWorker = child.targetType === SERVICE_WORKER_TARGET;
+    if (isServiceWorker && !this.mayInterceptServiceWorker(replication, child)) return CHILD_SESSION_VERDICT.resume;
+    const owner = { wcId: wc.id, sessionId: child.sessionId };
+    if (isServiceWorker) this.serviceWorkerInterceptorByTargetId.set(child.targetId, owner);
+    const enabled = await this.coordinator.sendCommand(wc, CDP.fetchEnable, { patterns: FETCH_PATTERNS }, child.sessionId).then(
+      () => true,
+      () => false,
+    );
+    if (!enabled) {
+      this.releaseServiceWorkerOwnership(child.targetId, wc.id, child.sessionId);
+      return this.verdictForUninstrumentedChild(wc, replication, child);
+    }
+    if (!this.wantsLeaderModeInterception(wc) || !this.childSessionsByWcId.get(wc.id)?.has(child.sessionId)) {
+      this.releaseServiceWorkerOwnership(child.targetId, wc.id, child.sessionId);
+      await this.coordinator.sendCommand(wc, CDP.fetchDisable, {}, child.sessionId).catch(tolerateDetachWhileDisabling);
+      return CHILD_SESSION_VERDICT.resume;
+    }
+    const sessions = entryFor(this.fetchEnabledChildSessionsByWcId, wc.id, () => new Map());
+    const intercepted: InterceptedChildSession = { keyScope, targetId: child.targetId, serviceWorkerIsolation: null };
+    sessions.set(child.sessionId, intercepted);
+    if (replication.role === REPLICATION_ROLE.follower && !isServiceWorker) {
+      const isolation: { script: string | null } = { script: null };
+      intercepted.serviceWorkerIsolation = isolation;
+      isolation.script = await this.isolateFromServiceWorker(wc, child.sessionId);
+      const stillIntercepted = this.fetchEnabledChildSessionsByWcId.get(wc.id)?.get(child.sessionId) === intercepted;
+      if (!stillIntercepted) await this.restoreServiceWorker(wc, isolation.script, child.sessionId);
+    }
+    return CHILD_SESSION_VERDICT.resume;
+  }
+
+  private verdictForUninstrumentedChild(wc: T, replication: LeaderReplication, child: ChildSessionInfo): ChildSessionVerdict {
+    if (replication.role !== REPLICATION_ROLE.follower) return CHILD_SESSION_VERDICT.resume;
+    const ctx = this.options.resolveViewportContext(wc.id);
+    if (ctx) {
+      this.notifyDivergenceIsolated({
+        tabId: ctx.tabId,
+        wcId: wc.id,
+        reason: 'follower-child-uninstrumented',
+        policy: replication.followerPolicy,
+        ordinal: 0,
+        method: '',
+        url: child.url,
+      });
+    }
+    return replication.followerPolicy === FOLLOWER_POLICY.failOpen ? CHILD_SESSION_VERDICT.resume : CHILD_SESSION_VERDICT.keepPaused;
+  }
+
+  private mayInterceptServiceWorker(replication: LeaderReplication, child: ChildSessionInfo): boolean {
+    if (replication.role !== REPLICATION_ROLE.leader || !child.targetId) return false;
+    const owner = this.serviceWorkerInterceptorByTargetId.get(child.targetId);
+    return owner === undefined || this.fetchEnabledChildSessionsByWcId.get(owner.wcId)?.has(owner.sessionId) !== true;
+  }
+
+  private handleChildSessionMessage(wc: T, sessionId: string, method: string, rawParams: unknown): void {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    if (method === CHILD_SESSION_DETACHED) {
+      this.forgetChildSession(wc.id, params);
+    } else if (method === CDP.fetchRequestPaused) {
+      void this.handleRequestPaused({ wc, sessionId }, params);
+    } else if (method === CDP.networkLoadingFailed) {
+      this.handleLoadingFailed({ wc, sessionId }, params);
+    }
+  }
+
+  private forgetChildSession(wcId: number, params: Record<string, unknown>): void {
+    if (typeof params.sessionId !== 'string') return;
+    this.childSessionsByWcId.get(wcId)?.delete(params.sessionId);
+    this.heldChildSessionsByWcId.get(wcId)?.delete(params.sessionId);
+    const sessions = this.fetchEnabledChildSessionsByWcId.get(wcId);
+    const child = sessions?.get(params.sessionId);
+    sessions?.delete(params.sessionId);
+    if (child) this.releaseServiceWorkerOwnership(child.targetId, wcId, params.sessionId);
+  }
+
+  private forgetAllChildSessions(wcId: number): void {
+    for (const [sessionId, child] of this.fetchEnabledChildSessionsByWcId.get(wcId) ?? []) {
+      this.releaseServiceWorkerOwnership(child.targetId, wcId, sessionId);
+    }
+    this.fetchEnabledChildSessionsByWcId.delete(wcId);
+    this.childSessionsByWcId.delete(wcId);
+    this.heldChildSessionsByWcId.delete(wcId);
+  }
+
+  private releaseServiceWorkerOwnership(targetId: string, wcId: number, sessionId: string): void {
+    const owner = this.serviceWorkerInterceptorByTargetId.get(targetId);
+    if (owner?.wcId === wcId && owner.sessionId === sessionId) this.serviceWorkerInterceptorByTargetId.delete(targetId);
+  }
+
+  private childKeyScope(port: FetchPort<T>): string | undefined {
+    if (port.sessionId === undefined) return SUBFRAME_ORIGIN_PREFIX;
+    return this.fetchEnabledChildSessionsByWcId.get(port.wc.id)?.get(port.sessionId)?.keyScope;
   }
 
   private async enableViewportInternal(wc: T): Promise<void> {
@@ -637,6 +902,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     } catch {
       return;
     }
+    await this.isolateFollowerFromServiceWorker(wc);
 
     if (
       !wc.isDestroyed() &&
@@ -644,6 +910,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       this.coordinator.isAttached(wc)
     ) {
       this.enabledWcIds.add(wc.id);
+      await this.interceptRememberedChildren(wc);
     } else {
       await this.disableViewportInternal(wc);
     }
@@ -652,6 +919,9 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   private async disableViewportInternal(wc: T): Promise<void> {
     this.enabledWcIds.delete(wc.id);
     this.failOpenWebContentsSlots(wc.id);
+    await this.disableChildSessionInterception(wc);
+    await this.releaseHeldChildSessions(wc);
+    await this.releaseFollowerServiceWorkerIsolation(wc);
 
     if (!this.fetchEnabledWcIds.has(wc.id)) {
       return;
@@ -659,12 +929,58 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     this.fetchEnabledWcIds.delete(wc.id);
 
     if (!wc.isDestroyed() && this.coordinator.isAttached(wc)) {
-      try {
-        await this.coordinator.sendCommand(wc, 'Fetch.disable');
-      } catch {
-        // Ignore transient detach errors.
-      }
+      await this.coordinator.sendCommand(wc, CDP.fetchDisable).catch(tolerateDetachWhileDisabling);
     }
+  }
+
+  private async isolateFollowerFromServiceWorker(wc: T): Promise<void> {
+    const ctx = this.options.resolveViewportContext(wc.id);
+    if (ctx?.leaderReplication?.role !== REPLICATION_ROLE.follower || this.followerServiceWorkerScriptByWcId.has(wc.id)) return;
+    this.followerServiceWorkerScriptByWcId.set(wc.id, '');
+    const identifier = await this.isolateFromServiceWorker(wc);
+    if (this.followerServiceWorkerScriptByWcId.has(wc.id)) this.followerServiceWorkerScriptByWcId.set(wc.id, identifier ?? '');
+  }
+
+  private async isolateFromServiceWorker(wc: T, sessionId?: string): Promise<string | null> {
+    await this.coordinator.sendCommand(wc, CDP.setBypassServiceWorker, { bypass: true }, sessionId).catch(tolerateDetachWhileDisabling);
+    const added = await this.coordinator
+      .sendCommand<{ identifier?: string }>(wc, CDP.addScriptOnNewDocument, { source: FOLLOWER_SERVICE_WORKER_MESSAGES_DROPPED }, sessionId)
+      .catch(() => null);
+    await this.coordinator
+      .sendCommand(wc, CDP.runtimeEvaluate, { expression: FOLLOWER_SERVICE_WORKER_MESSAGES_DROPPED }, sessionId)
+      .catch(tolerateDetachWhileDisabling);
+    return added?.identifier ?? null;
+  }
+
+  private async restoreServiceWorker(wc: T, identifier: string | null, sessionId?: string): Promise<void> {
+    await this.coordinator.sendCommand(wc, CDP.setBypassServiceWorker, { bypass: false }, sessionId).catch(tolerateDetachWhileDisabling);
+    if (identifier) {
+      await this.coordinator
+        .sendCommand(wc, CDP.removeScriptOnNewDocument, { identifier }, sessionId)
+        .catch(tolerateDetachWhileDisabling);
+    }
+  }
+
+  private async releaseFollowerServiceWorkerIsolation(wc: T): Promise<void> {
+    const identifier = this.followerServiceWorkerScriptByWcId.get(wc.id);
+    if (identifier === undefined) return;
+    this.followerServiceWorkerScriptByWcId.delete(wc.id);
+    if (wc.isDestroyed() || !this.coordinator.isAttached(wc)) return;
+    await this.restoreServiceWorker(wc, identifier || null);
+  }
+
+  private async disableChildSessionInterception(wc: T): Promise<void> {
+    const sessions = this.fetchEnabledChildSessionsByWcId.get(wc.id);
+    this.fetchEnabledChildSessionsByWcId.delete(wc.id);
+    if (!sessions) return;
+    for (const [sessionId, child] of sessions) this.releaseServiceWorkerOwnership(child.targetId, wc.id, sessionId);
+    if (wc.isDestroyed() || !this.coordinator.isAttached(wc)) return;
+    await Promise.allSettled(
+      Array.from(sessions, async ([sessionId, child]) => {
+        await this.coordinator.sendCommand(wc, CDP.fetchDisable, {}, sessionId).catch(tolerateDetachWhileDisabling);
+        if (child.serviceWorkerIsolation) await this.restoreServiceWorker(wc, child.serviceWorkerIsolation.script, sessionId);
+      }),
+    );
   }
 
   private failOpenWebContentsSlots(wcId: number): void {
@@ -741,10 +1057,10 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     this.matcherFor(ctx.tabId, ctx.leaderReplication).paneNavigated(ctx.leaderReplication.role, url);
   }
 
-  private handleLoadingFailed(wcId: number, params: Record<string, unknown>): void {
+  private handleLoadingFailed(port: FetchPort<T>, params: Record<string, unknown>): void {
     const requestId = typeof params.requestId === 'string' ? params.requestId : '';
     if (!requestId) return;
-    const netKey = `${wcId}:${requestId}`;
+    const netKey = this.networkKeyOf(port, requestId);
     const slot = this.inFlightByNetworkKey.get(netKey);
     if (!slot) return;
     this.finalizeSlot(slot, FAIL_RESPONSE, 0);
@@ -856,10 +1172,11 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   }
 
   private async sendFetchCommand<R = unknown>(
-    wc: T,
+    port: FetchPort<T>,
     method: string,
     params: Record<string, unknown>,
   ): Promise<R> {
+    const { wc } = port;
     // Chromium 134 (Electron 35) InterceptionJob UAF guard:
     // InterceptionJob::NotifyClient emits Fetch.requestPaused synchronously inside
     // RequestBodyCollector::Collect() before assigning `this->body_collector_`.
@@ -869,30 +1186,28 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     if (wc.isDestroyed() || !this.coordinator.isAttached(wc)) {
       throw new Error(`Debugger detached before ${method}`);
     }
-    return this.coordinator.sendCommand<R>(wc, method, params);
+    return this.coordinator.sendCommand<R>(wc, method, params, port.sessionId);
   }
 
-  private async safeContinueRequest(wc: T, requestId: string): Promise<void> {
+  private async safeContinueRequest(port: FetchPort<T>, requestId: string): Promise<void> {
+    const { wc } = port;
     if (wc.isDestroyed() || !this.coordinator.isAttached(wc)) return;
-    try {
-      await this.sendFetchCommand(wc, 'Fetch.continueRequest', { requestId });
-    } catch {
-      // Request may already be cancelled/closed.
-    }
+    await this.sendFetchCommand(port, CDP.fetchContinueRequest, { requestId }).catch(requestMayAlreadyBeClosed);
   }
 
   private async safeContinueResponse(
-    wc: T,
+    port: FetchPort<T>,
     requestId: string,
     responseErrorReason?: string,
   ): Promise<void> {
+    const { wc } = port;
     if (wc.isDestroyed() || !this.coordinator.isAttached(wc)) return;
     try {
-      await this.sendFetchCommand(wc, 'Fetch.continueResponse', { requestId });
+      await this.sendFetchCommand(port, 'Fetch.continueResponse', { requestId });
     } catch {
       if (responseErrorReason && !wc.isDestroyed() && this.coordinator.isAttached(wc)) {
         try {
-          await this.sendFetchCommand(wc, 'Fetch.failRequest', {
+          await this.sendFetchCommand(port, 'Fetch.failRequest', {
             requestId,
             errorReason: responseErrorReason,
           });
@@ -911,7 +1226,8 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     return this.mainFrameIdByWcId.get(wc.id) ?? null;
   }
 
-  private async handleRequestPaused(wc: T, params: Record<string, unknown>): Promise<void> {
+  private async handleRequestPaused(port: FetchPort<T>, params: Record<string, unknown>): Promise<void> {
+    const { wc } = port;
     const requestId = typeof params.requestId === 'string' ? params.requestId : '';
     if (!requestId) return;
 
@@ -919,19 +1235,28 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       params.responseStatusCode !== undefined || params.responseErrorReason !== undefined;
 
     if (isResponseStage) {
-      await this.handleResponseStage(wc, requestId, params);
+      await this.handleResponseStage(port, requestId, params);
       return;
     }
 
-    await this.handleRequestStage(wc, requestId, params);
+    await this.handleRequestStage(port, requestId, params);
   }
 
   private async handleRequestStage(
-    wc: T,
+    port: FetchPort<T>,
     requestId: string,
     params: Record<string, unknown>,
   ): Promise<void> {
+    const { wc } = port;
     const ctx = wc.isDestroyed() ? null : this.options.resolveViewportContext(wc.id);
+    if (port.sessionId !== undefined) {
+      await this.handleSubframeRequestStage(port, requestId, params, ctx);
+      return;
+    }
+    if (this.isNavigationEffectOutsideLeaderMode(params, ctx)) {
+      await this.safeContinueRequest(port, requestId);
+      return;
+    }
     if (
       !this.enabledWcIds.has(wc.id) ||
       wc.isDestroyed() ||
@@ -941,58 +1266,39 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       !ctx.pairedWc ||
       ctx.pairedWc.isDestroyed()
     ) {
-      await this.passThroughOutsideMatcher(wc, requestId, params, ctx);
+      await this.passThroughOutsideMatcher(port, requestId, params, ctx);
       return;
     }
 
     const mainFrameId = this.resolveMainFrameId(wc, ctx);
+    const isLeaderModeSubframe =
+      ctx.leaderReplication !== undefined && mainFrameId !== null && typeof params.frameId === 'string' && params.frameId !== mainFrameId;
+    if (isLeaderModeSubframe) {
+      await this.handleSubframeRequestStage(port, requestId, params, ctx);
+      return;
+    }
     if (
       mainFrameId === null ||
       typeof params.frameId !== 'string' ||
       params.frameId !== mainFrameId
     ) {
-      await this.passThroughOutsideMatcher(wc, requestId, params, ctx);
+      await this.passThroughOutsideMatcher(port, requestId, params, ctx);
       return;
     }
 
     const originA = parseAuthoritativeHttpOrigin(ctx.getOrigin(wc));
     const originB = parseAuthoritativeHttpOrigin(ctx.getOrigin(ctx.pairedWc));
     if (originA === null || originA !== originB) {
-      await this.passThroughOutsideMatcher(wc, requestId, params, ctx);
+      await this.passThroughOutsideMatcher(port, requestId, params, ctx);
       return;
     }
 
-    const req = (params.request ?? {}) as Record<string, unknown>;
-    const method = typeof req.method === 'string' ? req.method : 'GET';
-    const url = typeof req.url === 'string' ? req.url : '';
-    const hasPostData = req.hasPostData === true;
-    const postData = req.postData as string | undefined;
-    const resourceType = typeof params.resourceType === 'string' ? params.resourceType : '';
-    const networkId = typeof params.networkId === 'string' ? params.networkId : requestId;
-    const reqHeaders = extractRequestHeaders(req.headers);
-
-    if (hasPostData && hasNonTextPostDataEntries(req.postDataEntries)) {
-      await this.passThroughOutsideMatcher(wc, requestId, params, ctx);
+    const paused = normalizePausedRequest(requestId, params);
+    if (!paused) {
+      await this.passThroughOutsideMatcher(port, requestId, params, ctx);
       return;
     }
-
-    const normalized = normalizeRequestForDedup({
-      method,
-      url,
-      resourceType,
-      postData,
-      hasPostData,
-      requestHeaders: reqHeaders,
-    });
-    if (!normalized.eligible) {
-      await this.passThroughOutsideMatcher(wc, requestId, params, ctx);
-      return;
-    }
-
-    const headerDigest = crypto
-      .createHash('sha256')
-      .update(canonicalizeDiscriminatingHeaders(reqHeaders))
-      .digest('hex');
+    const { method, url, resourceType, networkId, normalized, headerDigest } = paused;
 
     const cacheKey = buildDedupCacheKey({
       tabId: ctx.tabId,
@@ -1001,23 +1307,17 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       normalizedKey: normalized.key,
     });
 
-    if (ctx.leaderReplication?.role === REPLICATION_ROLE.leader) {
-      const slot = this.openInFlightSlot(wc.id, ctx.tabId, cacheKey, originA, normalized.volatileValues, normalized.isMutation, networkId, LEADER_FLIGHT_LIFETIME);
-      slot.mirrorsErrorStatus = true;
-      this.matcherFor(ctx.tabId, ctx.leaderReplication).recordLeader(cacheKey, { slot, method, url });
-      await this.safeContinueRequest(wc, requestId);
-      return;
-    }
-    if (ctx.leaderReplication?.role === REPLICATION_ROLE.follower) {
-      await this.replayLeaderFlightToFollower(wc, ctx.leaderReplication, {
+    if (ctx.leaderReplication) {
+      await this.routeLeaderModeRequest(port, ctx.leaderReplication, {
         requestId,
         networkId,
         tabId: ctx.tabId,
         cacheKey,
+        pageOrigin: originA,
         method,
         url,
-        normalizedKey: normalized.key,
-        volatileValues: normalized.volatileValues,
+        resourceType,
+        normalized,
       });
       return;
     }
@@ -1057,7 +1357,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
             if (waitTimer) clearTimeout(waitTimer);
           });
 
-      const replayed = await this.fulfillFromBufferedFlight(wc, matched, buffered, {
+      const replayed = await this.fulfillFromBufferedFlight(port, matched, buffered, {
         requestId,
         networkId,
         tabId: ctx.tabId,
@@ -1065,18 +1365,18 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
         volatileValues: normalized.volatileValues,
       });
       if (!replayed) {
-        await this.safeContinueRequest(wc, requestId);
+        await this.safeContinueRequest(port, requestId);
       }
       return;
     }
 
     const perKeyQueueFullSoFailOpen = queue !== undefined && queue.length >= MAX_QUEUED_PER_KEY;
     if (perKeyQueueFullSoFailOpen) {
-      await this.safeContinueRequest(wc, requestId);
+      await this.safeContinueRequest(port, requestId);
       return;
     }
 
-    const slot = this.openInFlightSlot(wc.id, ctx.tabId, cacheKey, originA, normalized.volatileValues, normalized.isMutation, networkId, {
+    const slot = this.openInFlightSlot(wc.id, ctx.tabId, cacheKey, originA, normalized.volatileValues, normalized.isMutation, this.networkKeyOf(port, networkId), {
       inflightMs: this.inflightWaitTimeoutMs,
       retainMs: this.ttlMs,
     });
@@ -1088,7 +1388,100 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     }
     targetQueue.push(slot);
 
-    await this.safeContinueRequest(wc, requestId);
+    await this.safeContinueRequest(port, requestId);
+  }
+
+  private async handleSubframeRequestStage(
+    port: FetchPort<T>,
+    requestId: string,
+    params: Record<string, unknown>,
+    ctx: DedupViewportContext<T> | null,
+  ): Promise<void> {
+    const { wc } = port;
+    const replication = ctx?.active ? ctx.leaderReplication : undefined;
+    const paused = normalizePausedRequest(requestId, params);
+    const initiatorOrigin = paused ? parseAuthoritativeHttpOrigin(requestOriginHeader(paused.requestHeaders)) : null;
+    const pageOrigin = ctx ? parseAuthoritativeHttpOrigin(ctx.getOrigin(wc)) : null;
+    const keyScope = this.childKeyScope(port);
+    if (
+      !ctx ||
+      !replication ||
+      !this.enabledWcIds.has(wc.id) ||
+      keyScope === undefined ||
+      !ctx.pairedWc ||
+      ctx.pairedWc.isDestroyed() ||
+      paused === null ||
+      initiatorOrigin === null ||
+      pageOrigin === null ||
+      pageOrigin !== parseAuthoritativeHttpOrigin(ctx.getOrigin(ctx.pairedWc))
+    ) {
+      await this.passThroughOutsideMatcher(port, requestId, params, ctx);
+      return;
+    }
+    await this.routeLeaderModeRequest(port, replication, {
+      requestId,
+      networkId: paused.networkId,
+      tabId: ctx.tabId,
+      cacheKey: buildDedupCacheKey({
+        tabId: ctx.tabId,
+        initiatorOrigin: keyScope + initiatorOrigin,
+        headerDigest: paused.headerDigest,
+        normalizedKey: paused.normalized.key,
+      }),
+      pageOrigin,
+      method: paused.method,
+      url: paused.url,
+      resourceType: paused.resourceType,
+      normalized: paused.normalized,
+    });
+  }
+
+  private async routeLeaderModeRequest(
+    port: FetchPort<T>,
+    replication: LeaderReplication,
+    request: LeaderModeRequest,
+  ): Promise<void> {
+    const { normalized } = request;
+    if (replication.role === REPLICATION_ROLE.follower) {
+      await this.replayLeaderFlightToFollower(port, replication, {
+        requestId: request.requestId,
+        networkId: request.networkId,
+        tabId: request.tabId,
+        cacheKey: request.cacheKey,
+        method: request.method,
+        url: request.url,
+        normalizedKey: normalized.key,
+        volatileValues: normalized.volatileValues,
+      });
+      return;
+    }
+    const slot = this.openInFlightSlot(
+      port.wc.id,
+      request.tabId,
+      request.cacheKey,
+      request.pageOrigin,
+      normalized.volatileValues,
+      normalized.isMutation,
+      this.networkKeyOf(port, request.networkId),
+      LEADER_FLIGHT_LIFETIME,
+    );
+    slot.mirrorsErrorStatus = true;
+    slot.mirrorsRedirect = request.resourceType === DOCUMENT_RESOURCE_TYPE;
+    this.matcherFor(request.tabId, replication).recordLeader(request.cacheKey, { slot, method: request.method, url: request.url });
+    await this.safeContinueRequest(port, request.requestId);
+  }
+
+  private networkKeyOf(port: FetchPort<T>, networkId: string): string {
+    return port.sessionId === undefined ? `${port.wc.id}:${networkId}` : `${port.wc.id}:${port.sessionId}:${networkId}`;
+  }
+
+  private isNavigationEffectOutsideLeaderMode(
+    params: Record<string, unknown>,
+    ctx: DedupViewportContext<T> | null,
+  ): boolean {
+    if (typeof params.resourceType !== 'string' || !NAVIGATION_EFFECT_RESOURCE_TYPES.has(params.resourceType)) return false;
+    const method = String((params.request as { method?: unknown } | undefined)?.method ?? 'GET').toUpperCase();
+    return !ctx?.active || ctx.leaderReplication === undefined || !MUTATION_METHODS.has(method);
   }
 
   private openInFlightSlot(
@@ -1098,7 +1491,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     initiatorOrigin: string,
     volatileValues: Record<string, string>,
     isMutation: boolean,
-    networkId: string,
+    networkKey: string,
     lifetime: SlotLifetime,
   ): DedupSlot {
     while (this.allSlots.size >= MAX_TOTAL_SLOTS) {
@@ -1113,7 +1506,6 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     });
 
     const now = this.clock.now();
-    const networkKey = `${originWcId}:${networkId}`;
     const slot: DedupSlot = {
       cacheKey,
       tabId,
@@ -1133,6 +1525,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       networkKey,
       retainMs: lifetime.retainMs,
       mirrorsErrorStatus: false,
+      mirrorsRedirect: false,
     };
 
     slot.cleanupTimer = this.clock.schedule(() => {
@@ -1146,16 +1539,17 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   }
 
   private async replayLeaderFlightToFollower(
-    wc: T,
+    port: FetchPort<T>,
     replication: LeaderReplication,
     request: FollowerRequest,
   ): Promise<void> {
+    const { wc } = port;
     const claim = await this.matcherFor(request.tabId, replication).claimForFollower(
       request.cacheKey,
       replication.followerDeadlineMs,
     );
     if (!claim.matched) {
-      await this.settleUnmatchedFollower(wc, request, replication, claim.ordinal, claim.reason);
+      await this.settleUnmatchedFollower(port, request, replication, claim.ordinal, claim.reason);
       return;
     }
     const { slot } = claim.flight;
@@ -1164,34 +1558,36 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       this.removeSlot(slot);
     }
     const outcome = await slot.promise;
-    await this.mirrorLeaderOutcome(wc, replication, request, claim.ordinal, slot, outcome);
+    await this.mirrorLeaderOutcome(port, replication, request, claim.ordinal, slot, outcome);
   }
 
   private async mirrorLeaderOutcome(
-    wc: T,
+    port: FetchPort<T>,
     replication: LeaderReplication,
     request: FollowerRequest,
     ordinal: number,
     slot: DedupSlot,
     outcome: BufferedResponse,
   ): Promise<void> {
-    if (outcome.ok && (await this.fulfillFromBufferedFlight(wc, slot, outcome, request))) {
+    const { wc } = port;
+    if (outcome.ok && (await this.fulfillFromBufferedFlight(port, slot, outcome, request))) {
       return;
     }
     if (!outcome.ok && outcome.networkErrorReason !== undefined) {
-      await this.failFollowerRequest(wc, request.requestId, request.networkId, outcome.networkErrorReason);
+      await this.failFollowerRequest(port, request.requestId, request.networkId, outcome.networkErrorReason);
       return;
     }
     this.reportFollowerDivergence(wc, request, replication, ordinal, outcome.ok ? 'replay-failed' : 'leader-outcome-not-mirrorable');
-    await this.failFollowerRequest(wc, request.requestId, request.networkId, LEADER_OUTCOME_UNKNOWN);
+    await this.failFollowerRequest(port, request.requestId, request.networkId, LEADER_OUTCOME_UNKNOWN);
   }
 
   private async fulfillFromBufferedFlight(
-    wc: T,
+    port: FetchPort<T>,
     flight: DedupSlot,
     buffered: BufferedResponse | null,
     request: Pick<FollowerRequest, 'requestId' | 'networkId' | 'tabId' | 'normalizedKey' | 'volatileValues'>,
   ): Promise<boolean> {
+    const { wc } = port;
     if (!buffered || !buffered.ok || !this.isReplayStillValidAfterWait(wc, request.tabId, flight)) {
       return false;
     }
@@ -1204,7 +1600,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     if (bodyBase64.length > 0) {
       fulfillParams.body = bodyBase64;
     }
-    const fulfilled = await this.sendFetchCommand(wc, 'Fetch.fulfillRequest', fulfillParams).then(
+    const fulfilled = await this.sendFetchCommand(port, 'Fetch.fulfillRequest', fulfillParams).then(
       () => true,
       () => false,
     );
@@ -1215,12 +1611,13 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   }
 
   private async settleUnmatchedFollower(
-    wc: T,
+    port: FetchPort<T>,
     request: FollowerRequest,
     requestedAs: LeaderReplication,
     ordinal: number,
     reason: UnmatchedReason,
   ): Promise<void> {
+    const { wc } = port;
     const ctx = this.options.resolveViewportContext(wc.id);
     const replication =
       ctx && ctx.active && ctx.tabId === request.tabId && this.enabledWcIds.has(wc.id)
@@ -1228,28 +1625,29 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
         : undefined;
     if (replication?.role !== REPLICATION_ROLE.follower) {
       this.reportFollowerDivergence(wc, request, requestedAs, ordinal, 'replication-disabled');
-      await this.safeContinueRequest(wc, request.requestId);
+      await this.safeContinueRequest(port, request.requestId);
       return;
     }
     this.reportFollowerDivergence(wc, request, replication, ordinal, reason);
     if (replication.followerPolicy === FOLLOWER_POLICY.failOpen) {
-      await this.safeContinueRequest(wc, request.requestId);
+      await this.safeContinueRequest(port, request.requestId);
       return;
     }
-    await this.failFollowerRequest(wc, request.requestId, request.networkId, BLOCKED_BY_CLIENT);
+    await this.failFollowerRequest(port, request.requestId, request.networkId, BLOCKED_BY_CLIENT);
   }
 
   private async passThroughOutsideMatcher(
-    wc: T,
+    port: FetchPort<T>,
     requestId: string,
     params: Record<string, unknown>,
     ctx: DedupViewportContext<T> | null,
   ): Promise<void> {
+    const { wc } = port;
     const replication = ctx?.active ? ctx.leaderReplication : undefined;
     const req = (params.request ?? {}) as Record<string, unknown>;
     const method = typeof req.method === 'string' ? req.method.toUpperCase() : 'GET';
     if (!ctx || replication?.role !== REPLICATION_ROLE.follower || !MUTATION_METHODS.has(method)) {
-      await this.safeContinueRequest(wc, requestId);
+      await this.safeContinueRequest(port, requestId);
       return;
     }
     this.notifyDivergenceIsolated({
@@ -1262,11 +1660,11 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       url: typeof req.url === 'string' ? req.url : '',
     });
     if (replication.followerPolicy === FOLLOWER_POLICY.failOpen) {
-      await this.safeContinueRequest(wc, requestId);
+      await this.safeContinueRequest(port, requestId);
       return;
     }
     const networkId = typeof params.networkId === 'string' ? params.networkId : requestId;
-    await this.failFollowerRequest(wc, requestId, networkId, BLOCKED_BY_CLIENT);
+    await this.failFollowerRequest(port, requestId, networkId, BLOCKED_BY_CLIENT);
   }
 
   private reportFollowerDivergence(
@@ -1287,8 +1685,9 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     });
   }
 
-  private async failFollowerRequest(wc: T, requestId: string, networkId: string, errorReason: string): Promise<void> {
-    if (await this.safeFailRequest(wc, requestId, errorReason)) {
+  private async failFollowerRequest(port: FetchPort<T>, requestId: string, networkId: string, errorReason: string): Promise<void> {
+    const { wc } = port;
+    if (await this.safeFailRequest(port, requestId, errorReason)) {
       this.notifyFollowerBlockedIsolated(wc.id, networkId);
     }
   }
@@ -1309,9 +1708,10 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     }
   }
 
-  private async safeFailRequest(wc: T, requestId: string, errorReason: string): Promise<boolean> {
+  private async safeFailRequest(port: FetchPort<T>, requestId: string, errorReason: string): Promise<boolean> {
+    const { wc } = port;
     if (wc.isDestroyed() || !this.coordinator.isAttached(wc)) return false;
-    return this.sendFetchCommand(wc, 'Fetch.failRequest', { requestId, errorReason }).then(
+    return this.sendFetchCommand(port, 'Fetch.failRequest', { requestId, errorReason }).then(
       () => true,
       requestAlreadyClosedByRenderer,
     );
@@ -1374,18 +1774,19 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   }
 
   private async handleResponseStage(
-    wc: T,
+    port: FetchPort<T>,
     requestId: string,
     params: Record<string, unknown>,
   ): Promise<void> {
+    const { wc } = port;
     const networkId = typeof params.networkId === 'string' ? params.networkId : requestId;
-    const netKey = `${wc.id}:${networkId}`;
+    const netKey = this.networkKeyOf(port, networkId);
     const slot = this.inFlightByNetworkKey.get(netKey);
     const responseErrorReason =
       typeof params.responseErrorReason === 'string' ? params.responseErrorReason : undefined;
 
     if (!slot) {
-      await this.safeContinueResponse(wc, requestId, responseErrorReason);
+      await this.safeContinueResponse(port, requestId, responseErrorReason);
       return;
     }
     this.inFlightByNetworkKey.delete(netKey);
@@ -1405,7 +1806,11 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
         .filter((h) => typeof h.name === 'string' && typeof h.value === 'string')
         .map((h) => ({ name: h.name!, value: h.value! }));
 
-      if (!isCacheableDedupStatus(responseCode) && !(slot.mirrorsErrorStatus && isMirrorableErrorStatus(responseCode))) {
+      const mirrorable =
+        isCacheableDedupStatus(responseCode) ||
+        (slot.mirrorsErrorStatus && isMirrorableErrorStatus(responseCode)) ||
+        (slot.mirrorsRedirect && isRedirectWithLocation(responseCode, responseHeaders));
+      if (!mirrorable) {
         this.finalizeSlot(slot, FAIL_RESPONSE, 0);
         return;
       }
@@ -1435,8 +1840,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       if (!shouldSkipResponseBodyFetch(responseCode)) {
         let bodyTimer: ReturnType<typeof setTimeout> | null = null;
         const bodyRes = (await Promise.race([
-          this.sendFetchCommand<{ body?: string; base64Encoded?: boolean }>(
-            wc,
+          this.sendFetchCommand<{ body?: string; base64Encoded?: boolean }>(port,
             'Fetch.getResponseBody',
             { requestId },
           ),
@@ -1489,7 +1893,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     } catch {
       this.finalizeSlot(slot, FAIL_RESPONSE, 0);
     } finally {
-      await this.safeContinueResponse(wc, requestId, responseErrorReason);
+      await this.safeContinueResponse(port, requestId, responseErrorReason);
     }
   }
 }
