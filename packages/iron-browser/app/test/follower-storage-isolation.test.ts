@@ -39,9 +39,10 @@ function fakeScope() {
   const shared = new FakeStorage();
   const lockRequests: string[] = [];
   class FakeLockManager {
-    request(name: string): Promise<string> {
+    request(name: string, ...rest: unknown[]): Promise<unknown> {
       lockRequests.push(name);
-      return Promise.resolve(name);
+      const callback = rest.at(-1);
+      return Promise.resolve(typeof callback === 'function' ? callback({ name, mode: 'exclusive' }) : name);
     }
     async query() {
       return { held: [{ name: PREFIX + 'leader-election' }, { name: 'leader-election' }], pending: [{ name: 'other' }] };
@@ -139,6 +140,8 @@ describe('follower storage and channel isolation', () => {
     expect(FakeStorage.prototype.getItem.call(ls, 'k')).toBe('mine');
     expect(env.shared.getItem('k')).toBe('shared');
     expect(ls.constructor).toBe(FakeStorage);
+    expect(FakeStorage.prototype.setItem.name).toBe('setItem');
+    expect(FakeStorage.prototype.setItem.length).toBe(2);
     expect('constructor' in ls).toBe(true);
     expect(() => ls.setItem('only-key')).toThrow(TypeError);
     expect(() => ls.getItem()).toThrow(TypeError);
@@ -150,6 +153,9 @@ describe('follower storage and channel isolation', () => {
     await locks.request('leader-election');
     expect(env.lockRequests).toEqual([PREFIX + 'leader-election']);
     expect(await locks.query()).toEqual({ held: [{ name: 'leader-election' }], pending: [] });
+    const granted = await locks.request('leader-election', { ifAvailable: true }, (lock: { name: string; mode: string }) => [lock.name, lock.mode]);
+    expect(granted).toEqual(['leader-election', 'exclusive']);
+    expect(env.lockRequests.at(-1)).toBe(PREFIX + 'leader-election');
     env.scope[RESTORE_KEY]();
     await locks.request('leader-election');
     expect(env.lockRequests.at(-1)).toBe('leader-election');

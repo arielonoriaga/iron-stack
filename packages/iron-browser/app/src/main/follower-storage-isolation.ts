@@ -15,6 +15,7 @@ type IsolationScope = Record<string, unknown> & {
 
 export function isolateFollowerStorageChannels(scope: IsolationScope, prefix: string, restoreKey: string): void {
   if (scope[restoreKey]) return;
+  const NAME_PROPERTY = 'name';
   const undo: Array<() => void> = [];
   const redefine = (owner: object, key: string, descriptor: PropertyDescriptor) => {
     const original = Object.getOwnPropertyDescriptor(owner, key);
@@ -34,14 +35,14 @@ export function isolateFollowerStorageChannels(scope: IsolationScope, prefix: st
 
   const NativeChannel = scope.BroadcastChannel as (new (...args: unknown[]) => object) | undefined;
   if (typeof NativeChannel === 'function') {
-    const nativeName = Object.getOwnPropertyDescriptor(NativeChannel.prototype, 'name')?.get;
+    const nativeName = Object.getOwnPropertyDescriptor(NativeChannel.prototype, NAME_PROPERTY)?.get;
     class FollowerBroadcastChannel extends NativeChannel {
       constructor(...args: unknown[]) {
         super(...(args.length === 0 ? [] : [prefix + String(args[0])]));
       }
     }
     if (nativeName) {
-      Object.defineProperty(FollowerBroadcastChannel.prototype, 'name', {
+      Object.defineProperty(FollowerBroadcastChannel.prototype, NAME_PROPERTY, {
         configurable: true,
         get(this: object) {
           return unprefixed(String(nativeName.call(this)));
@@ -59,6 +60,16 @@ export function isolateFollowerStorageChannels(scope: IsolationScope, prefix: st
       writable: true,
       value: function request(this: unknown, ...args: unknown[]) {
         if (args.length > 0) args[0] = prefix + String(args[0]);
+        const callback = args.at(-1);
+        if (args.length > 1 && typeof callback === 'function') {
+          args[args.length - 1] = (lock: { name?: string } | null) =>
+            callback(
+              lock &&
+                new Proxy(lock, {
+                  get: (target, prop) => (prop === NAME_PROPERTY ? unprefixed(String(target.name)) : Reflect.get(target, prop, target)),
+                }),
+            );
+        }
         return nativeRequest.apply(this, args);
       },
     });
@@ -168,12 +179,12 @@ export function isolateFollowerStorageChannels(scope: IsolationScope, prefix: st
     for (const method of ['getItem', 'setItem', 'removeItem', 'clear', 'key']) {
       const native = storagePrototype[method];
       if (typeof native !== 'function') continue;
-      redefine(storagePrototype, method, {
-        writable: true,
-        value: function routedToOverlay(this: unknown, ...args: unknown[]) {
-          return this === overlay ? (api[method] as (...a: unknown[]) => unknown)(...args) : native.apply(this, args);
-        },
-      });
+      const routed = function (this: unknown, ...args: unknown[]) {
+        return this === overlay ? (api[method] as (...a: unknown[]) => unknown)(...args) : native.apply(this, args);
+      };
+      Object.defineProperty(routed, NAME_PROPERTY, { value: native.name, configurable: true });
+      Object.defineProperty(routed, 'length', { value: native.length, configurable: true });
+      redefine(storagePrototype, method, { writable: true, value: routed });
     }
     redefine(scope, 'localStorage', { get: () => overlay });
 
