@@ -115,6 +115,7 @@ import { CdpFrameTraceSession } from './cdp-frame-trace';
 import { DebuggerCoordinator } from './debugger-coordinator';
 import { HeapProfilerManager, type HeapAction } from './heap-profiler';
 import { MirrorRelay, type MirrorViewportLookup } from './mirror-relay';
+import { resolveCrossOriginFrameTarget, type FrameInputTarget } from './oopif-input-target';
 import {
   FOLLOWER_POLICY,
   INFLIGHT_WAIT_TIMEOUT_MS,
@@ -450,6 +451,7 @@ export class TabManager implements MirrorViewportLookup {
       },
       onDivergence: (report) => this.publishFollowerDivergence(report),
       onFollowerBlocked: (wcId, networkId) => this.effectLedger.markBlockedByPolicy(wcId, networkId),
+      gestureSeqFor: (tabId) => this.effectLedger.gestureSeqNow(tabId),
       onDedupIncrement: (wcId, countDelta) => {
         const hit = this.findTabAndRoleByWcId(wcId);
         if (!hit) return;
@@ -1936,6 +1938,10 @@ export class TabManager implements MirrorViewportLookup {
       void this.requestDedup.setViewportEnabled(pWc, active);
       void this.wsSseMux.syncViewport(pWc, active);
     }
+  }
+
+  resolveCrossOriginFrameInput(wc: WebContents, cssX: number, cssY: number): Promise<FrameInputTarget | null> {
+    return resolveCrossOriginFrameTarget(wc, this.debuggerCoordinator, cssX, cssY);
   }
 
   async beforeMouseDispatch(wc: WebContents): Promise<void> {

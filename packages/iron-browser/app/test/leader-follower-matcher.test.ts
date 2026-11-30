@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  DEFAULT_STRUCTURAL_GRACE_MS,
   LeaderFollowerMatcher,
   PANE_SIDE,
   type FollowerClaim,
@@ -193,5 +194,80 @@ describe('LeaderFollowerMatcher (src/main/leader-follower-matcher.ts)', () => {
     expect(matcher.trackedKeyCount()).toBe(3);
     matcher.restart();
     expect(matcher.trackedKeyCount()).toBe(0);
+  });
+});
+
+describe('structural fallback (P4)', () => {
+  const sameFamily = (leader: string, follower: string) => leader.split(':')[0] === follower.split(':')[0];
+  const GRACE = DEFAULT_STRUCTURAL_GRACE_MS;
+
+  function structuralRig() {
+    const clock = new ManualSlotClock();
+    const matcher = new LeaderFollowerMatcher<string, string>({
+      clock,
+      unclaimedFlightTtlMs: DEADLINE_MS,
+      maxPendingPerSide: 8,
+      maxTrackedKeys: 8,
+      onUnclaimedFlight: () => undefined,
+      structurallyMatches: sameFamily,
+    });
+    const flightOf = (claim: FollowerClaim<string>) => (claim.matched ? claim.flight : claim.reason);
+    return { clock, matcher, flightOf };
+  }
+
+  test('after the grace period a follower request with a different key claims the oldest structurally matching flight', async () => {
+    const { clock, matcher, flightOf } = structuralRig();
+    matcher.recordLeader('bet#n1', 'L1', 'bet:n1');
+    matcher.recordLeader('bet#n2', 'L2', 'bet:n2');
+    matcher.recordLeader('cashout#n3', 'L3', 'cashout:n3');
+    const first = matcher.claimForFollower('bet#f1', DEADLINE_MS, 'bet:f1');
+    const second = matcher.claimForFollower('bet#f2', DEADLINE_MS, 'bet:f2');
+    clock.advance(GRACE);
+    expect([flightOf(await first), flightOf(await second)]).toEqual(['L1', 'L2']);
+  });
+
+  test('an exact key always wins over an older structural candidate', async () => {
+    const { matcher, flightOf } = structuralRig();
+    matcher.recordLeader('bet#n1', 'L1', 'bet:n1');
+    matcher.recordLeader('bet#same', 'L2', 'bet:same');
+    expect(flightOf(await matcher.claimForFollower('bet#same', DEADLINE_MS, 'bet:same'))).toBe('L2');
+  });
+
+  test('a waiting follower is answered by a later structurally matching leader flight once it has had its grace', async () => {
+    const { clock, matcher, flightOf } = structuralRig();
+    const waiting = matcher.claimForFollower('bet#f1', DEADLINE_MS, 'bet:f1');
+    matcher.recordLeader('cashout#n0', 'L0', 'cashout:n0');
+    matcher.recordLeader('bet#n1', 'L1', 'bet:n1');
+    clock.advance(GRACE);
+    expect(flightOf(await waiting)).toBe('L1');
+  });
+
+  test('a follower-only request never steals a flight whose exact twin arrives within the grace period', async () => {
+    const { clock, matcher, flightOf } = structuralRig();
+    matcher.recordLeader('bet#n1', 'L-bet', 'bet:n1');
+    const followerOnly = matcher.claimForFollower('bet#ping', DEADLINE_MS, 'bet:ping');
+    clock.advance(GRACE / 5);
+    const twin = matcher.claimForFollower('bet#n1', DEADLINE_MS, 'bet:n1');
+    clock.advance(DEADLINE_MS);
+    expect(flightOf(await twin)).toBe('L-bet');
+    expect(flightOf(await followerOnly)).toBe('no-leader-flight-by-deadline');
+  });
+
+  test('a waiting follower is not answered by a different leader flight while its exact twin is still on the way', async () => {
+    const { clock, matcher, flightOf } = structuralRig();
+    const waitingA = matcher.claimForFollower('bet#a', DEADLINE_MS, 'bet:a');
+    matcher.recordLeader('bet#b', 'L-b', 'bet:b');
+    clock.advance(GRACE / 5);
+    matcher.recordLeader('bet#a', 'L-a', 'bet:a');
+    clock.advance(GRACE);
+    expect(flightOf(await waitingA)).toBe('L-a');
+  });
+
+  test('without structural identities the matcher stays exact-only', async () => {
+    const { clock, matcher } = structuralRig();
+    matcher.recordLeader('bet#n1', 'L1');
+    const waiting = matcher.claimForFollower('bet#f1', DEADLINE_MS, 'bet:f1');
+    clock.advance(DEADLINE_MS + 1);
+    expect((await waiting).matched).toBe(false);
   });
 });

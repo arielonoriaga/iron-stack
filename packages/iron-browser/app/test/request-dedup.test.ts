@@ -19,6 +19,7 @@ import {
   type FollowerDeadlinePolicy,
   type SlotClock,
 } from '../src/main/request-dedup';
+import { DEFAULT_STRUCTURAL_GRACE_MS, UNMATCHED_REASON } from '../src/main/leader-follower-matcher';
 import { ManualSlotClock } from './manual-slot-clock';
 
 import {
@@ -1779,7 +1780,7 @@ describe('P2 leader-mode replication (src/main/request-dedup.ts)', () => {
     }
   });
 
-  async function setupLeaderRig(opts?: { followerPolicy?: FollowerDeadlinePolicy; followerDeadlineMs?: number }) {
+  async function setupLeaderRig(opts?: { followerPolicy?: FollowerDeadlinePolicy; followerDeadlineMs?: number; gestureSeqFor?: (tabId: string) => number | null }) {
     const clock = new ManualSlotClock();
     const coordinator = new DebuggerCoordinator();
     const leader = new FakeWebContents();
@@ -1799,6 +1800,7 @@ describe('P2 leader-mode replication (src/main/request-dedup.ts)', () => {
       resolveViewportContext: (wcId) => contexts.get(wcId) ?? null,
       onDivergence: (report) => divergences.push(report),
       onFollowerBlocked: (wcId, networkId) => blocked.push({ wcId, networkId }),
+      gestureSeqFor: opts?.gestureSeqFor,
       clock,
     });
     disposables.push(dedup);
@@ -2470,6 +2472,42 @@ describe('P2 leader-mode replication (src/main/request-dedup.ts)', () => {
     await Promise.all([enabling, preparing]);
     const isolations = follower.debugger.commands.filter((c) => c.method === CDP_SETUP.addScript && c.sessionId === SESSION.followerFrame);
     expect(isolations).toHaveLength(1);
+  });
+
+  test('V-01: a follower body that differs only by an unseen random field is answered by the leader flight', async () => {
+    const { clock, leader, follower, divergences } = await setupLeaderRig({ followerPolicy: FOLLOWER_POLICY.failOpen });
+    await leaderFlight(leader, 'l1', '{"bet":10,"x_nonce":"5f1c2a9e-0b7d-4c3e-9a61-2f8d7b3c4e10"}');
+    await followerRequest(follower, 'f1', '{"bet":10,"x_nonce":"a93e77d1-6c2b-4f08-8d15-7e4b0c9f2a31"}');
+    clock.advance(DEFAULT_STRUCTURAL_GRACE_MS);
+    await flushMicrotasks();
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual(['f1']);
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(divergences).toEqual([]);
+  });
+
+  test('V-02: a viewport-specific field matches only within the same mirrored gesture', async () => {
+    for (const sameGesture of [true, false]) {
+      let gesture = 1;
+      const { clock, leader, follower, divergences } = await setupLeaderRig({ gestureSeqFor: () => gesture });
+      await leaderFlight(leader, 'l1', '{"a":1,"deviceType":"desktop"}');
+      if (!sameGesture) gesture += 1;
+      await followerRequest(follower, 'f1', '{"a":1,"deviceType":"mobile"}');
+      clock.advance(8001);
+      await flushMicrotasks();
+      expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual(sameGesture ? ['f1'] : []);
+      expect(commandsFor(follower, CDP_FETCH.failRequest)).toEqual(sameGesture ? [] : ['f1']);
+      expect(divergences.some((d) => d.reason === UNMATCHED_REASON.noLeaderFlightByDeadline)).toBe(!sameGesture);
+    }
+  });
+
+  test('V-03: a different amount is never matched structurally outside a shared gesture', async () => {
+    const { clock, leader, follower } = await setupLeaderRig();
+    await leaderFlight(leader, 'l1', '{"bet":10}');
+    await followerRequest(follower, 'f1', '{"bet":20}');
+    clock.advance(8001);
+    await flushMicrotasks();
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual([]);
+    expect(commandsFor(follower, CDP_FETCH.failRequest)).toEqual(['f1']);
   });
 
   test('C-04: a follower iframe mutation without an Origin header is blocked under fail-closed, never sent', async () => {

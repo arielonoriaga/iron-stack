@@ -2,6 +2,20 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { IpcMainEvent, WebContents } from 'electron';
+import type { FrameInputTarget } from './oopif-input-target';
+
+const FRAME_INPUT_BUDGET_MS = 250;
+const FRAME_STEP = { sent: 'sent', failed: 'failed', timedOut: 'timedOut' } as const;
+
+function withinBudget<T>(work: Promise<T>, budgetMs: number, onTimeout: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(onTimeout), budgetMs);
+  });
+  return Promise.race([work, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
 
 function resolveDefaultIpcMain(): IpcMainLike {
   let mod: { ipcMain?: IpcMainLike } | undefined;
@@ -111,6 +125,7 @@ export interface MirrorViewportLookup {
   getOrigin?: (wc: WebContents) => string | null;
   isMainFrame?: (wc: WebContents, frame: unknown) => boolean;
   beforeMouseDispatch?: (wc: WebContents) => Promise<void>;
+  resolveCrossOriginFrameInput?: (wc: WebContents, cssX: number, cssY: number) => Promise<FrameInputTarget | null>;
 }
 
 export interface IpcMainLike {
@@ -629,6 +644,8 @@ export class MirrorRelay {
     const y = Math.round(cssY * viewportScale);
     const count = Math.max(1, Math.min(3, Math.trunc(clickCount || 1)));
     const modMask = modifiersToCdpMask(modifiers);
+    const frame = wc.debugger.isAttached() ? await this.resolveFrameWithinBudget(wc, cssX, cssY) : null;
+    if (frame && (await this.clickInsideFrameSession(wc, frame, viewportScale, button, count, modMask))) return;
     if (wc.debugger.isAttached()) {
       await this.sendBoundedMouseMoved(wc, {
         type: 'mouseMoved',
@@ -664,6 +681,34 @@ export class MirrorRelay {
     wc.sendInputEvent({ type: 'mouseMove', x, y, modifiers: mods });
     wc.sendInputEvent({ type: 'mouseDown', x, y, button, clickCount: count, modifiers: mods });
     wc.sendInputEvent({ type: 'mouseUp', x, y, button, clickCount: count, modifiers: mods });
+  }
+
+  private resolveFrameWithinBudget(wc: WebContents, cssX: number, cssY: number): Promise<FrameInputTarget | null> {
+    if (!this.lookup.resolveCrossOriginFrameInput) return Promise.resolve(null);
+    const lookup = this.lookup.resolveCrossOriginFrameInput(wc, cssX, cssY).catch(() => null);
+    return withinBudget(lookup, FRAME_INPUT_BUDGET_MS, null);
+  }
+
+  private async clickInsideFrameSession(
+    wc: WebContents,
+    frame: FrameInputTarget,
+    viewportScale: number,
+    button: 'left' | 'middle' | 'right',
+    clickCount: number,
+    modifiers: number,
+  ): Promise<boolean> {
+    const at = { x: Math.round(frame.x * viewportScale), y: Math.round(frame.y * viewportScale), modifiers };
+    const send = (params: Record<string, unknown>) =>
+      withinBudget(
+        wc.debugger.sendCommand('Input.dispatchMouseEvent', params, frame.sessionId).then(() => FRAME_STEP.sent, () => FRAME_STEP.failed),
+        FRAME_INPUT_BUDGET_MS,
+        FRAME_STEP.timedOut,
+      );
+    if ((await send({ type: 'mouseMoved', button: 'none', ...at })) !== FRAME_STEP.sent || wc.isDestroyed()) return false;
+    const pressed = await send({ type: 'mousePressed', button, clickCount, ...at });
+    if (pressed === FRAME_STEP.failed) return false;
+    await send({ type: 'mouseReleased', button, clickCount, ...at });
+    return true;
   }
 
   async dispatchTrustedMouseEvent(

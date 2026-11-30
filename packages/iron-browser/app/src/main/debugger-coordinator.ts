@@ -49,6 +49,8 @@ export interface ChildSessionInfo {
 }
 
 const SETTLED_FULFILLED = 'fulfilled';
+const TARGET_ATTACHED = 'Target.attachedToTarget';
+const TARGET_DETACHED = 'Target.detachedFromTarget';
 
 export const CHILD_SESSION_VERDICT = { resume: 'resume', keepPaused: 'keepPaused' } as const;
 export type ChildSessionVerdict = (typeof CHILD_SESSION_VERDICT)[keyof typeof CHILD_SESSION_VERDICT];
@@ -75,12 +77,22 @@ function notifyEachIsolatingFailures(
   }
 }
 
+function trackChildSession(sessions: Map<string, string>, method: string, rawParams: unknown): void {
+  const params = (rawParams ?? {}) as { sessionId?: unknown; targetInfo?: { targetId?: unknown }; targetId?: unknown };
+  if (method === TARGET_ATTACHED && typeof params.sessionId === 'string' && typeof params.targetInfo?.targetId === 'string') {
+    sessions.set(params.targetInfo.targetId, params.sessionId);
+  } else if (method === TARGET_DETACHED && typeof params.sessionId === 'string') {
+    for (const [targetId, sessionId] of sessions) if (sessionId === params.sessionId) sessions.delete(targetId);
+  }
+}
+
 function yieldOutOfElectronDebuggerMicrotaskScope(): Promise<void> {
   return new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 interface WcEntry {
   wc: DebuggerTarget;
+  childSessionByTargetId: Map<string, string>;
   participants: Map<string, DebuggerParticipantHooks>;
   needsRestore: boolean;
   detachEpoch: number;
@@ -103,6 +115,7 @@ export class DebuggerCoordinator {
 
     const entry: WcEntry = {
       wc,
+      childSessionByTargetId: new Map(),
       participants: new Map(),
       needsRestore: false,
       detachEpoch: 0,
@@ -112,9 +125,11 @@ export class DebuggerCoordinator {
         if (entry.disposing) return;
         entry.detachEpoch += 1;
         entry.needsRestore = true;
+        entry.childSessionByTargetId.clear();
         notifyEachIsolatingFailures(entry.participants.values(), (p) => p.onDetach?.(reason));
       },
       onMessageListener: (_event, method, params, sessionId) => {
+        trackChildSession(entry.childSessionByTargetId, method, params);
         if (sessionId) {
           notifyEachIsolatingFailures(entry.participants.values(), (p) =>
             p.onChildSessionMessage?.(method, params, sessionId),
@@ -224,6 +239,10 @@ export class DebuggerCoordinator {
       const cur = this.entries.get(wc.id);
       cur?.participants.delete(id);
     };
+  }
+
+  childSessionForTarget(wc: DebuggerTarget, targetId: string): string | undefined {
+    return this.entries.get(wc.id)?.childSessionByTargetId.get(targetId);
   }
 
   async prepareChildSession(wc: DebuggerTarget, child: ChildSessionInfo): Promise<ChildSessionVerdict> {

@@ -38,6 +38,7 @@ import {
   type UnclaimedFlight,
   type UnmatchedReason,
 } from './leader-follower-matcher';
+import { structuralIdentityOf, structurallyCompatible, type StructuralIdentity } from '../shared/structural-identity';
 
 export const MUTATION_TTL_MS = 2500;
 export const INFLIGHT_WAIT_TIMEOUT_MS = 8000;
@@ -64,6 +65,8 @@ const CDP = {
 } as const;
 const DOCUMENT_RESOURCE_TYPE = 'Document';
 const ORIGIN_HEADER = 'origin';
+const CONTENT_TYPE_HEADER = 'content-type';
+const FORM_CONTENT_TYPE = /^\s*application\/x-www-form-urlencoded\b/i;
 const requestMayAlreadyBeClosed = (): void => undefined;
 const tolerateDetachWhileDisabling = (): void => undefined;
 
@@ -75,6 +78,8 @@ interface PausedDedupRequest {
   requestHeaders: HeaderMapInput | undefined;
   normalized: NormalizedDedupRequest;
   headerDigest: string;
+  postData: string | undefined;
+  formEncoded: boolean;
 }
 
 function normalizePausedRequest(requestId: string, params: Record<string, unknown>): PausedDedupRequest | null {
@@ -102,6 +107,8 @@ function normalizePausedRequest(requestId: string, params: Record<string, unknow
     requestHeaders,
     normalized,
     headerDigest: crypto.createHash('sha256').update(canonicalizeDiscriminatingHeaders(requestHeaders)).digest('hex'),
+    postData: req.postData as string | undefined,
+    formEncoded: FORM_CONTENT_TYPE.test(requestHeaderValue(requestHeaders, CONTENT_TYPE_HEADER)),
   };
 }
 
@@ -127,20 +134,38 @@ const CHILD_KEY_SCOPE_BY_TARGET_TYPE: ReadonlyMap<string, string> = new Map([
   ['iframe', SUBFRAME_ORIGIN_PREFIX],
   [SERVICE_WORKER_TARGET, ''],
 ]);
-const FOLLOWER_SERVICE_WORKER_MESSAGES_DROPPED =
-  "(()=>{if(typeof ServiceWorker==='undefined')return;Object.defineProperty(ServiceWorker.prototype,'postMessage',{value:function postMessage(){},configurable:true,writable:true});})();";
+const FOLLOWER_DATABASE_PREFIX = '__iron_follower__:';
+export const FOLLOWER_SHARED_STATE_ISOLATION = [
+  "(()=>{const R='__ironFollowerRestore';if(globalThis[R])return;const undo=[];",
+  "const def=(o,k,v)=>Object.defineProperty(o,k,{value:v,configurable:true,writable:true});",
+  "const keep=(o,k)=>{const d=Object.getOwnPropertyDescriptor(o,k);undo.push(()=>{if(d)Object.defineProperty(o,k,d);else delete o[k];});};",
+  "if(typeof ServiceWorker!=='undefined'){const s=ServiceWorker.prototype;keep(s,'postMessage');def(s,'postMessage',function postMessage(){});}",
+  "if(typeof IDBFactory!=='undefined'){const P=" + JSON.stringify(FOLLOWER_DATABASE_PREFIX) + ";const f=IDBFactory.prototype;",
+  "const nativeOpen=f.open,nativeDelete=f.deleteDatabase,nativeList=f.databases;keep(f,'open');keep(f,'deleteDatabase');",
+  "def(f,'open',function open(...a){if(a.length===0)return nativeOpen.call(this);a[0]=P+String(a[0]);return nativeOpen.apply(this,a);});",
+  "def(f,'deleteDatabase',function deleteDatabase(...a){if(a.length===0)return nativeDelete.call(this);a[0]=P+String(a[0]);return nativeDelete.apply(this,a);});",
+  "if(nativeList){keep(f,'databases');def(f,'databases',async function databases(){return (await nativeList.call(this)).filter((d)=>d.name.startsWith(P)).map((d)=>({...d,name:d.name.slice(P.length)}));});}",
+  "const db=typeof IDBDatabase!=='undefined'?IDBDatabase.prototype:null;const nd=db&&Object.getOwnPropertyDescriptor(db,'name');",
+  "if(nd&&nd.get){keep(db,'name');Object.defineProperty(db,'name',{get(){const n=nd.get.call(this);return n.startsWith(P)?n.slice(P.length):n;},configurable:true});}}",
+  "def(globalThis,R,()=>{undo.reverse().forEach((u)=>u());delete globalThis[R];});})();",
+].join('');
+export const FOLLOWER_SHARED_STATE_RESTORE = "globalThis.__ironFollowerRestore&&globalThis.__ironFollowerRestore();";
 
 interface InterceptedChildSession {
   keyScope: string;
   targetId: string;
-  serviceWorkerIsolation: { script: string | null } | null;
+  sharedStateIsolation: { script: string | null } | null;
 }
 
-function requestOriginHeader(headers: HeaderMapInput | undefined): string {
+function requestHeaderValue(headers: HeaderMapInput | undefined, lowerName: string): string {
   const pairs = Array.isArray(headers)
     ? headers.map((h) => [h.name, h.value] as const)
     : Object.entries((headers ?? {}) as Record<string, string>);
-  return pairs.find(([name]) => name.toLowerCase() === ORIGIN_HEADER)?.[1] ?? '';
+  return pairs.find(([name]) => name.toLowerCase() === lowerName)?.[1] ?? '';
+}
+
+function requestOriginHeader(headers: HeaderMapInput | undefined): string {
+  return requestHeaderValue(headers, ORIGIN_HEADER);
 }
 const LEADER_OUTCOME_UNKNOWN = 'Failed';
 
@@ -243,6 +268,7 @@ export interface RequestDedupOptions<T extends DebuggerTarget = WebContents> {
   onViewportActivation?: (wc: T, enabled: boolean) => void;
   onDivergence?: (report: DivergenceReport) => void;
   onFollowerBlocked?: (wcId: number, networkId: string) => void;
+  gestureSeqFor?: (tabId: string) => number | null;
   clock?: SlotClock;
   ttlMs?: number;
   inflightWaitTimeoutMs?: number;
@@ -295,6 +321,9 @@ interface LeaderModeRequest {
   url: string;
   resourceType: string;
   normalized: NormalizedDedupRequest;
+  structuralScope: string;
+  postData: string | undefined;
+  formEncoded: boolean;
 }
 
 interface SlotLifetime {
@@ -317,6 +346,7 @@ interface FollowerRequest {
   url: string;
   normalizedKey: string;
   volatileValues: Record<string, string>;
+  structural: StructuralIdentity | undefined;
 }
 
 const FAIL_RESPONSE: BufferedResponse = {
@@ -503,12 +533,12 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   private readonly childInterceptionsInFlight = new Map<string, Promise<ChildSessionVerdict>>();
   private readonly heldChildSessionsByWcId = new Map<number, Set<string>>();
   private readonly serviceWorkerInterceptorByTargetId = new Map<string, { wcId: number; sessionId: string }>();
-  private readonly followerServiceWorkerScriptByWcId = new Map<number, string>();
+  private readonly followerIsolationScriptByWcId = new Map<number, string>();
   private readonly slotsByKey = new Map<string, DedupSlot[]>();
   private readonly allSlots = new Set<DedupSlot>();
   private readonly inFlightByNetworkKey = new Map<string, DedupSlot>();
   private readonly dedupCountByTab = new Map<string, number>();
-  private readonly leaderMatchers = new Map<string, LeaderFollowerMatcher<LeaderFlight>>();
+  private readonly leaderMatchers = new Map<string, LeaderFollowerMatcher<LeaderFlight, StructuralIdentity>>();
   private totalBufferedBytes = 0;
 
   private readonly ttlMs: number;
@@ -586,7 +616,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     this.mainFrameIdByWcId.delete(wcId);
     this.enableLocks.delete(wcId);
     this.forgetAllChildSessions(wcId);
-    this.followerServiceWorkerScriptByWcId.delete(wcId);
+    this.followerIsolationScriptByWcId.delete(wcId);
     this.failOpenWebContentsSlots(wcId);
   }
 
@@ -679,7 +709,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       },
       onDetach: () => {
         this.forgetAllChildSessions(wc.id);
-        this.followerServiceWorkerScriptByWcId.delete(wc.id);
+        this.followerIsolationScriptByWcId.delete(wc.id);
         this.enabledWcIds.delete(wc.id);
         this.fetchEnabledWcIds.delete(wc.id);
         this.mainFrameIdByWcId.delete(wc.id);
@@ -780,14 +810,14 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       return CHILD_SESSION_VERDICT.resume;
     }
     const sessions = entryFor(this.fetchEnabledChildSessionsByWcId, wc.id, () => new Map());
-    const intercepted: InterceptedChildSession = { keyScope, targetId: child.targetId, serviceWorkerIsolation: null };
+    const intercepted: InterceptedChildSession = { keyScope, targetId: child.targetId, sharedStateIsolation: null };
     sessions.set(child.sessionId, intercepted);
     if (replication.role === REPLICATION_ROLE.follower && !isServiceWorker) {
       const isolation: { script: string | null } = { script: null };
-      intercepted.serviceWorkerIsolation = isolation;
-      isolation.script = await this.isolateFromServiceWorker(wc, child.sessionId);
+      intercepted.sharedStateIsolation = isolation;
+      isolation.script = await this.isolateFollowerSharedState(wc, child.sessionId);
       const stillIntercepted = this.fetchEnabledChildSessionsByWcId.get(wc.id)?.get(child.sessionId) === intercepted;
-      if (!stillIntercepted) await this.restoreServiceWorker(wc, isolation.script, child.sessionId);
+      if (!stillIntercepted) await this.restoreFollowerSharedState(wc, isolation.script, child.sessionId);
     }
     return CHILD_SESSION_VERDICT.resume;
   }
@@ -902,7 +932,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     } catch {
       return;
     }
-    await this.isolateFollowerFromServiceWorker(wc);
+    await this.isolateFollowerViewport(wc);
 
     if (
       !wc.isDestroyed() &&
@@ -921,7 +951,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     this.failOpenWebContentsSlots(wc.id);
     await this.disableChildSessionInterception(wc);
     await this.releaseHeldChildSessions(wc);
-    await this.releaseFollowerServiceWorkerIsolation(wc);
+    await this.releaseFollowerViewportIsolation(wc);
 
     if (!this.fetchEnabledWcIds.has(wc.id)) {
       return;
@@ -933,27 +963,30 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     }
   }
 
-  private async isolateFollowerFromServiceWorker(wc: T): Promise<void> {
+  private async isolateFollowerViewport(wc: T): Promise<void> {
     const ctx = this.options.resolveViewportContext(wc.id);
-    if (ctx?.leaderReplication?.role !== REPLICATION_ROLE.follower || this.followerServiceWorkerScriptByWcId.has(wc.id)) return;
-    this.followerServiceWorkerScriptByWcId.set(wc.id, '');
-    const identifier = await this.isolateFromServiceWorker(wc);
-    if (this.followerServiceWorkerScriptByWcId.has(wc.id)) this.followerServiceWorkerScriptByWcId.set(wc.id, identifier ?? '');
+    if (ctx?.leaderReplication?.role !== REPLICATION_ROLE.follower || this.followerIsolationScriptByWcId.has(wc.id)) return;
+    this.followerIsolationScriptByWcId.set(wc.id, '');
+    const identifier = await this.isolateFollowerSharedState(wc);
+    if (this.followerIsolationScriptByWcId.has(wc.id)) this.followerIsolationScriptByWcId.set(wc.id, identifier ?? '');
   }
 
-  private async isolateFromServiceWorker(wc: T, sessionId?: string): Promise<string | null> {
+  private async isolateFollowerSharedState(wc: T, sessionId?: string): Promise<string | null> {
     await this.coordinator.sendCommand(wc, CDP.setBypassServiceWorker, { bypass: true }, sessionId).catch(tolerateDetachWhileDisabling);
     const added = await this.coordinator
-      .sendCommand<{ identifier?: string }>(wc, CDP.addScriptOnNewDocument, { source: FOLLOWER_SERVICE_WORKER_MESSAGES_DROPPED }, sessionId)
+      .sendCommand<{ identifier?: string }>(wc, CDP.addScriptOnNewDocument, { source: FOLLOWER_SHARED_STATE_ISOLATION }, sessionId)
       .catch(() => null);
     await this.coordinator
-      .sendCommand(wc, CDP.runtimeEvaluate, { expression: FOLLOWER_SERVICE_WORKER_MESSAGES_DROPPED }, sessionId)
+      .sendCommand(wc, CDP.runtimeEvaluate, { expression: FOLLOWER_SHARED_STATE_ISOLATION }, sessionId)
       .catch(tolerateDetachWhileDisabling);
     return added?.identifier ?? null;
   }
 
-  private async restoreServiceWorker(wc: T, identifier: string | null, sessionId?: string): Promise<void> {
+  private async restoreFollowerSharedState(wc: T, identifier: string | null, sessionId?: string): Promise<void> {
     await this.coordinator.sendCommand(wc, CDP.setBypassServiceWorker, { bypass: false }, sessionId).catch(tolerateDetachWhileDisabling);
+    await this.coordinator
+      .sendCommand(wc, CDP.runtimeEvaluate, { expression: FOLLOWER_SHARED_STATE_RESTORE }, sessionId)
+      .catch(tolerateDetachWhileDisabling);
     if (identifier) {
       await this.coordinator
         .sendCommand(wc, CDP.removeScriptOnNewDocument, { identifier }, sessionId)
@@ -961,12 +994,12 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     }
   }
 
-  private async releaseFollowerServiceWorkerIsolation(wc: T): Promise<void> {
-    const identifier = this.followerServiceWorkerScriptByWcId.get(wc.id);
+  private async releaseFollowerViewportIsolation(wc: T): Promise<void> {
+    const identifier = this.followerIsolationScriptByWcId.get(wc.id);
     if (identifier === undefined) return;
-    this.followerServiceWorkerScriptByWcId.delete(wc.id);
+    this.followerIsolationScriptByWcId.delete(wc.id);
     if (wc.isDestroyed() || !this.coordinator.isAttached(wc)) return;
-    await this.restoreServiceWorker(wc, identifier || null);
+    await this.restoreFollowerSharedState(wc, identifier || null);
   }
 
   private async disableChildSessionInterception(wc: T): Promise<void> {
@@ -978,7 +1011,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     await Promise.allSettled(
       Array.from(sessions, async ([sessionId, child]) => {
         await this.coordinator.sendCommand(wc, CDP.fetchDisable, {}, sessionId).catch(tolerateDetachWhileDisabling);
-        if (child.serviceWorkerIsolation) await this.restoreServiceWorker(wc, child.serviceWorkerIsolation.script, sessionId);
+        if (child.sharedStateIsolation) await this.restoreFollowerSharedState(wc, child.sharedStateIsolation.script, sessionId);
       }),
     );
   }
@@ -1011,11 +1044,12 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     }
   }
 
-  private matcherFor(tabId: string, replication: LeaderReplication): LeaderFollowerMatcher<LeaderFlight> {
+  private matcherFor(tabId: string, replication: LeaderReplication): LeaderFollowerMatcher<LeaderFlight, StructuralIdentity> {
     let matcher = this.leaderMatchers.get(tabId);
     if (!matcher) {
-      matcher = new LeaderFollowerMatcher<LeaderFlight>({
+      matcher = new LeaderFollowerMatcher<LeaderFlight, StructuralIdentity>({
         clock: this.clock,
+        structurallyMatches: (leader, follower) => structurallyCompatible(leader, follower, this.clock.now()),
         unclaimedFlightTtlMs: replication.followerDeadlineMs,
         maxPendingPerSide: MAX_FOLLOWER_WAITERS_PER_TAB,
         maxTrackedKeys: MAX_TRACKED_LEADER_KEYS,
@@ -1298,7 +1332,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       await this.passThroughOutsideMatcher(port, requestId, params, ctx);
       return;
     }
-    const { method, url, resourceType, networkId, normalized, headerDigest } = paused;
+    const { method, url, resourceType, networkId, normalized, headerDigest, postData, formEncoded } = paused;
 
     const cacheKey = buildDedupCacheKey({
       tabId: ctx.tabId,
@@ -1318,6 +1352,9 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
         url,
         resourceType,
         normalized,
+        structuralScope: [ctx.tabId, resourceType, originA, headerDigest].join('::'),
+        postData,
+        formEncoded,
       });
       return;
     }
@@ -1433,6 +1470,9 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       url: paused.url,
       resourceType: paused.resourceType,
       normalized: paused.normalized,
+      structuralScope: [ctx.tabId, paused.resourceType, keyScope + initiatorOrigin, paused.headerDigest].join('::'),
+      postData: paused.postData,
+      formEncoded: paused.formEncoded,
     });
   }
 
@@ -1442,6 +1482,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     request: LeaderModeRequest,
   ): Promise<void> {
     const { normalized } = request;
+    const structural = this.structuralIdentityOf(request);
     if (replication.role === REPLICATION_ROLE.follower) {
       await this.replayLeaderFlightToFollower(port, replication, {
         requestId: request.requestId,
@@ -1452,6 +1493,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
         url: request.url,
         normalizedKey: normalized.key,
         volatileValues: normalized.volatileValues,
+        structural,
       });
       return;
     }
@@ -1467,8 +1509,21 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     );
     slot.mirrorsErrorStatus = true;
     slot.mirrorsRedirect = request.resourceType === DOCUMENT_RESOURCE_TYPE;
-    this.matcherFor(request.tabId, replication).recordLeader(request.cacheKey, { slot, method: request.method, url: request.url });
+    this.matcherFor(request.tabId, replication).recordLeader(request.cacheKey, { slot, method: request.method, url: request.url }, structural);
     await this.safeContinueRequest(port, request.requestId);
+  }
+
+  private structuralIdentityOf(request: LeaderModeRequest): StructuralIdentity | undefined {
+    return (
+      structuralIdentityOf({
+        scope: request.structuralScope,
+        method: request.method,
+        url: request.url,
+        postData: request.postData,
+        formEncoded: request.formEncoded,
+        gestureSeq: this.options.gestureSeqFor?.(request.tabId) ?? null,
+      }) ?? undefined
+    );
   }
 
   private networkKeyOf(port: FetchPort<T>, networkId: string): string {
@@ -1547,6 +1602,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     const claim = await this.matcherFor(request.tabId, replication).claimForFollower(
       request.cacheKey,
       replication.followerDeadlineMs,
+      request.structural,
     );
     if (!claim.matched) {
       await this.settleUnmatchedFollower(port, request, replication, claim.ordinal, claim.reason);

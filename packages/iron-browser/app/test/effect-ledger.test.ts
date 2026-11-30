@@ -727,6 +727,16 @@ describe('EffectLedger privacy, bounds and liveness', () => {
     expect(childMethods.indexOf('Fetch.enable')).toBeLessThan(childMethods.indexOf('Runtime.runIfWaitingForDebugger'));
   });
 
+  test('the coordinator maps attached child targets to their sessions and forgets them on detach', async () => {
+    const coordinator = new DebuggerCoordinator();
+    const wc = new LedgerFakeWebContents();
+    coordinator.registerParticipant(wc, 'observer', {});
+    wc.cdp('Target.attachedToTarget', { sessionId: 'S-1', targetInfo: { type: 'iframe', targetId: 'F-1' }, waitingForDebugger: false });
+    expect(coordinator.childSessionForTarget(wc, 'F-1')).toBe('S-1');
+    wc.cdp('Target.detachedFromTarget', { sessionId: 'S-1' });
+    expect(coordinator.childSessionForTarget(wc, 'F-1')).toBeUndefined();
+  });
+
   test('a child a participant keeps paused is not resumed until the ledger is disabled', async () => {
     const HELD_SESSION = 'S-held';
     const RESUME_CHILD = 'Runtime.runIfWaitingForDebugger';

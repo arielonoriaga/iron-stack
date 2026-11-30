@@ -12,14 +12,14 @@ class FakeIpcMain extends EventEmitter implements IpcMainLike {}
 
 class FakeDebugger {
   attached = true;
-  commands: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  commands: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
 
   isAttached(): boolean {
     return this.attached;
   }
 
-  async sendCommand(method: string, params?: Record<string, unknown>): Promise<unknown> {
-    this.commands.push({ method, params });
+  async sendCommand(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<unknown> {
+    this.commands.push(sessionId === undefined ? { method, params } : { method, params, sessionId });
     return {};
   }
 }
@@ -92,6 +92,8 @@ async function flushMicrotasks(turns = 6): Promise<void> {
 }
 
 const relaysToDispose: MirrorRelay[] = [];
+const MOUSE_EVENT = 'Input.dispatchMouseEvent';
+const RELEASED = 'mouseReleased';
 
 function createRelay(
   lookup: MirrorViewportLookup,
@@ -855,6 +857,77 @@ describe('MirrorRelay M4A security & replication', () => {
     expect(wc.debugger.commands[1]!.params).toMatchObject({ type: 'mousePressed', x: 20, y: 40 });
     expect(wc.debugger.commands[2]!.params).toMatchObject({ type: 'mouseReleased', x: 20, y: 40 });
     expect(wc.inputEvents.length).toBe(0);
+  });
+
+  test('a click over a cross-origin iframe is dispatched on that frame session in frame-local coordinates', async () => {
+    const FRAME_SESSION = 'S-oopif';
+    const wc = new FakeWebContents(98);
+    const { relay } = createRelay({
+      findByWebContentsId: () => null,
+      resolveCrossOriginFrameInput: async (_wc: WebContents, cssX: number, cssY: number) => ({ sessionId: FRAME_SESSION, x: cssX - 100, y: cssY - 50 }),
+    } as unknown as MirrorViewportLookup);
+    await relay.dispatchTrustedClick(wc as unknown as WebContents, 140, 90, 'left', 1, [], 2);
+    const mouse = wc.debugger.commands.filter((c) => c.method === MOUSE_EVENT);
+    expect(mouse.map((c) => [c.params?.type, c.sessionId, c.params?.x, c.params?.y])).toEqual([
+      ['mouseMoved', FRAME_SESSION, 80, 80],
+      ['mousePressed', FRAME_SESSION, 80, 80],
+      ['mouseReleased', FRAME_SESSION, 80, 80],
+    ]);
+  });
+
+  test('the frame lookup is called as a method of the viewport lookup', async () => {
+    class LookupWithState {
+      readonly frameSession = 'S-method';
+      findByWebContentsId() {
+        return null;
+      }
+      async resolveCrossOriginFrameInput() {
+        return { sessionId: this.frameSession, x: 1, y: 1 };
+      }
+    }
+    const wc = new FakeWebContents(94);
+    const { relay } = createRelay(new LookupWithState() as unknown as MirrorViewportLookup);
+    await relay.dispatchTrustedClick(wc as unknown as WebContents, 10, 10);
+    expect(wc.debugger.commands.filter((c) => c.method === MOUSE_EVENT).map((c) => c.sessionId)).toEqual(['S-method', 'S-method', 'S-method']);
+  });
+
+  test('a frame lookup that hangs falls back to the page click within the budget', async () => {
+    const wc = new FakeWebContents(96);
+    const { relay } = createRelay({
+      findByWebContentsId: () => null,
+      resolveCrossOriginFrameInput: () => new Promise(() => undefined),
+    } as unknown as MirrorViewportLookup);
+    await relay.dispatchTrustedClick(wc as unknown as WebContents, 10, 10);
+    const sessions = wc.debugger.commands.filter((c) => c.method === MOUSE_EVENT).map((c) => c.sessionId);
+    expect(sessions).toEqual([undefined, undefined, undefined]);
+  });
+
+  test('a frame click whose release fails after the press is not replayed on the page', async () => {
+    const FRAME_SESSION = 'S-oopif';
+    const wc = new FakeWebContents(95);
+    wc.debugger.sendCommand = async (method: string, params?: Record<string, unknown>, sessionId?: string) => {
+      wc.debugger.commands.push({ method, params, sessionId });
+      if (sessionId && params?.type === RELEASED) throw new Error('frame gone');
+      return {};
+    };
+    const { relay } = createRelay({
+      findByWebContentsId: () => null,
+      resolveCrossOriginFrameInput: async () => ({ sessionId: FRAME_SESSION, x: 5, y: 5 }),
+    } as unknown as MirrorViewportLookup);
+    await relay.dispatchTrustedClick(wc as unknown as WebContents, 10, 10);
+    const pageClicks = wc.debugger.commands.filter((c) => c.method === MOUSE_EVENT && c.sessionId === undefined);
+    expect(pageClicks).toEqual([]);
+  });
+
+  test('a click outside any cross-origin iframe stays on the page session', async () => {
+    const wc = new FakeWebContents(97);
+    const { relay } = createRelay({
+      findByWebContentsId: () => null,
+      resolveCrossOriginFrameInput: async () => null,
+    } as unknown as MirrorViewportLookup);
+    await relay.dispatchTrustedClick(wc as unknown as WebContents, 10, 10);
+    const sessions = wc.debugger.commands.filter((c) => c.method === MOUSE_EVENT).map((c) => c.sessionId);
+    expect(sessions).toEqual([undefined, undefined, undefined]);
   });
 
   test('EchoLoopGuard beginReplaying keeps isEcho=true across >140ms async dispatch until endReplaying', async () => {

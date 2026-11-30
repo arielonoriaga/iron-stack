@@ -6,6 +6,8 @@ export interface SlotClock {
   cancel(timer: SlotTimer): void;
 }
 
+export const DEFAULT_STRUCTURAL_GRACE_MS = 1000;
+
 export const PANE_SIDE = { leader: 'leader', follower: 'follower' } as const;
 export type PaneSide = (typeof PANE_SIDE)[keyof typeof PANE_SIDE];
 
@@ -34,30 +36,38 @@ export interface UnclaimedFlight<F> {
   readonly cause: UnclaimedCause;
 }
 
-export interface LeaderFollowerMatcherOptions<F> {
+export interface LeaderFollowerMatcherOptions<F, S = never> {
   clock: SlotClock;
+  structurallyMatches?: (leader: S, follower: S) => boolean;
+  structuralGraceMs?: number;
   unclaimedFlightTtlMs: number;
   maxPendingPerSide: number;
   maxTrackedKeys: number;
   onUnclaimedFlight: (unclaimed: UnclaimedFlight<F>) => void;
 }
 
-interface PendingFlight<F> {
+interface PendingFlight<F, S> {
   readonly flight: F;
   readonly ordinal: number;
   readonly leaderDocument: number;
   readonly timer: SlotTimer;
+  readonly structural: S | undefined;
+  readonly arrival: number;
+  readonly bornAt: number;
 }
 
-interface PendingClaim<F> {
+interface PendingClaim<F, S> {
   readonly ordinal: number;
   readonly settle: (claim: FollowerClaim<F>) => void;
   readonly timer: SlotTimer;
+  readonly structural: S | undefined;
+  readonly arrival: number;
+  readonly bornAt: number;
 }
 
-interface KeyQueues<F> {
-  readonly flights: PendingFlight<F>[];
-  readonly claims: PendingClaim<F>[];
+interface KeyQueues<F, S> {
+  readonly flights: PendingFlight<F, S>[];
+  readonly claims: PendingClaim<F, S>[];
 }
 
 interface PairedNavigation {
@@ -71,13 +81,14 @@ interface SoloLeaderCommit {
   readonly url: string;
 }
 
-export class LeaderFollowerMatcher<F> {
+export class LeaderFollowerMatcher<F, S = never> {
+  private arrivals = 0;
   private leaderDocument = 0;
   private followerDocument = 0;
   private readonly followerDocumentByLeaderDocument = new Map<number, number>([[0, 0]]);
   private pairedNavigation: PairedNavigation | null = null;
   private soloLeaderCommit: SoloLeaderCommit | null = null;
-  private readonly queuesByKey = new Map<string, KeyQueues<F>>();
+  private readonly queuesByKey = new Map<string, KeyQueues<F, S>>();
   private readonly ordinalsBySide = {
     [PANE_SIDE.leader]: new Map<string, number>(),
     [PANE_SIDE.follower]: new Map<string, number>(),
@@ -85,7 +96,7 @@ export class LeaderFollowerMatcher<F> {
   private pendingFlights = 0;
   private pendingClaims = 0;
 
-  constructor(private readonly options: LeaderFollowerMatcherOptions<F>) {}
+  constructor(private readonly options: LeaderFollowerMatcherOptions<F, S>) {}
 
   trackedKeyCount(): number {
     return Math.max(this.ordinalsBySide.leader.size, this.ordinalsBySide.follower.size, this.queuesByKey.size);
@@ -95,48 +106,49 @@ export class LeaderFollowerMatcher<F> {
     return this.followerDocumentByLeaderDocument.size;
   }
 
-  recordLeader(key: string, flight: F): { ordinal: number } {
+  recordLeader(key: string, flight: F, structural?: S): { ordinal: number } {
     const ordinal = this.nextOrdinal(PANE_SIDE.leader, key);
-    const queues = this.queuesFor(key);
-    const claim = this.pairedWithCurrentFollower(this.leaderDocument) ? queues.claims.shift() : undefined;
-    if (claim) {
-      this.options.clock.cancel(claim.timer);
-      this.pendingClaims -= 1;
+    const pairedNow = this.pairedWithCurrentFollower(this.leaderDocument);
+    const exact = pairedNow ? this.queuesFor(key).claims[0] : undefined;
+    if (exact) {
+      this.settleClaim(key, exact, flight);
       this.dropKeyIfIdle(key);
-      claim.settle({ matched: true, flight, ordinal: claim.ordinal });
       return { ordinal };
     }
     if (this.pendingFlights >= this.options.maxPendingPerSide) {
       this.expireOldestFlight();
     }
-    const entry: PendingFlight<F> = {
+    const entry: PendingFlight<F, S> = {
       flight,
       ordinal,
       leaderDocument: this.leaderDocument,
       timer: this.options.clock.schedule(() => this.expireFlight(key, entry, UNCLAIMED_CAUSE.stale), this.options.unclaimedFlightTtlMs),
+      structural,
+      arrival: this.nextArrival(),
+      bornAt: this.options.clock.now(),
     };
     this.queuesFor(key).flights.push(entry);
     this.pendingFlights += 1;
+    this.scheduleStructuralAttempt(structural, () => this.matchFlightStructurally(key, entry));
     return { ordinal };
   }
 
-  claimForFollower(key: string, deadlineMs: number): Promise<FollowerClaim<F>> {
+  claimForFollower(key: string, deadlineMs: number, structural?: S): Promise<FollowerClaim<F>> {
     const ordinal = this.nextOrdinal(PANE_SIDE.follower, key);
-    const flights = this.queuesByKey.get(key)?.flights;
-    const index = flights?.findIndex((f) => this.pairedWithCurrentFollower(f.leaderDocument)) ?? -1;
-    if (flights && index !== -1) {
-      const [entry] = flights.splice(index, 1);
-      this.options.clock.cancel(entry!.timer);
-      this.pendingFlights -= 1;
-      this.dropKeyIfIdle(key);
-      return Promise.resolve({ matched: true, flight: entry!.flight, ordinal });
+    const exact = this.queuesByKey.get(key)?.flights.find((f) => this.pairedWithCurrentFollower(f.leaderDocument));
+    if (exact) {
+      this.takeFlight(key, exact);
+      return Promise.resolve({ matched: true, flight: exact.flight, ordinal });
     }
     if (this.pendingClaims >= this.options.maxPendingPerSide) {
       return Promise.resolve({ matched: false, reason: UNMATCHED_REASON.followerWaitCap, ordinal });
     }
     return new Promise((settle) => {
-      const claim: PendingClaim<F> = {
+      const claim: PendingClaim<F, S> = {
         ordinal,
+        structural,
+        arrival: this.nextArrival(),
+        bornAt: this.options.clock.now(),
         settle,
         timer: this.options.clock.schedule(() => {
           this.removeClaim(key, claim);
@@ -145,6 +157,7 @@ export class LeaderFollowerMatcher<F> {
       };
       this.queuesFor(key).claims.push(claim);
       this.pendingClaims += 1;
+      this.scheduleStructuralAttempt(structural, () => this.matchClaimStructurally(key, claim));
     });
   }
 
@@ -249,8 +262,8 @@ export class LeaderFollowerMatcher<F> {
     }
   }
 
-  private dropFlights(shouldDrop: (f: PendingFlight<F>) => boolean, cause: UnclaimedCause): void {
-    const dropped: PendingFlight<F>[] = [];
+  private dropFlights(shouldDrop: (f: PendingFlight<F, S>) => boolean, cause: UnclaimedCause): void {
+    const dropped: PendingFlight<F, S>[] = [];
     for (const [key, queues] of Array.from(this.queuesByKey)) {
       for (let i = queues.flights.length - 1; i >= 0; i -= 1) {
         if (shouldDrop(queues.flights[i]!)) dropped.unshift(...queues.flights.splice(i, 1));
@@ -265,7 +278,7 @@ export class LeaderFollowerMatcher<F> {
   }
 
   private releaseClaims(): void {
-    const claims: PendingClaim<F>[] = [];
+    const claims: PendingClaim<F, S>[] = [];
     for (const [key, queues] of Array.from(this.queuesByKey)) {
       claims.push(...queues.claims.splice(0));
       this.dropKeyIfIdle(key);
@@ -277,14 +290,86 @@ export class LeaderFollowerMatcher<F> {
     }
   }
 
-  private expireFlight(key: string, entry: PendingFlight<F>, cause: UnclaimedCause): void {
+  private nextArrival(): number {
+    this.arrivals += 1;
+    return this.arrivals;
+  }
+
+  private scheduleStructuralAttempt(structural: S | undefined, attempt: () => void): void {
+    if (structural === undefined || !this.options.structurallyMatches) return;
+    this.options.clock.schedule(attempt, this.structuralGraceMs());
+  }
+
+  private structuralGraceMs(): number {
+    return this.options.structuralGraceMs ?? DEFAULT_STRUCTURAL_GRACE_MS;
+  }
+
+  private pastGrace(bornAt: number): boolean {
+    return this.options.clock.now() - bornAt >= this.structuralGraceMs();
+  }
+
+  private matchFlightStructurally(key: string, entry: PendingFlight<F, S>): void {
+    const matches = this.options.structurallyMatches;
+    const leader = entry.structural;
+    if (!matches || leader === undefined || !this.queuesByKey.get(key)?.flights.includes(entry)) return;
+    if (!this.pairedWithCurrentFollower(entry.leaderDocument)) return;
+    const waiting = this.oldestAcrossOtherKeys(key, (q) => q.claims, (c) =>
+      c.structural !== undefined && this.pastGrace(c.bornAt) && matches(leader, c.structural),
+    );
+    if (!waiting) return;
+    this.takeFlight(key, entry);
+    this.settleClaim(waiting.key, waiting.item, entry.flight);
+  }
+
+  private matchClaimStructurally(key: string, claim: PendingClaim<F, S>): void {
+    const matches = this.options.structurallyMatches;
+    const follower = claim.structural;
+    if (!matches || follower === undefined || !this.queuesByKey.get(key)?.claims.includes(claim)) return;
+    const available = this.oldestAcrossOtherKeys(key, (q) => q.flights, (f) =>
+      f.structural !== undefined &&
+      this.pastGrace(f.bornAt) &&
+      this.pairedWithCurrentFollower(f.leaderDocument) &&
+      matches(f.structural, follower),
+    );
+    if (!available) return;
+    this.takeFlight(available.key, available.item);
+    this.settleClaim(key, claim, available.item.flight);
+  }
+
+  private settleClaim(key: string, claim: PendingClaim<F, S>, flight: F): void {
+    this.removeClaim(key, claim);
+    this.options.clock.cancel(claim.timer);
+    claim.settle({ matched: true, flight, ordinal: claim.ordinal });
+  }
+
+  private oldestAcrossOtherKeys<E extends { readonly arrival: number }>(
+    exceptKey: string,
+    pick: (queues: KeyQueues<F, S>) => readonly E[],
+    eligible: (item: E) => boolean,
+  ): { key: string; item: E } | undefined {
+    let best: { key: string; item: E } | undefined;
+    for (const [key, queues] of this.queuesByKey) {
+      if (key === exceptKey) continue;
+      for (const item of pick(queues)) {
+        if (eligible(item) && (!best || item.arrival < best.item.arrival)) best = { key, item };
+      }
+    }
+    return best;
+  }
+
+  private takeFlight(key: string, entry: PendingFlight<F, S>): boolean {
     const flights = this.queuesByKey.get(key)?.flights;
     const index = flights?.indexOf(entry) ?? -1;
-    if (!flights || index === -1) return;
+    if (!flights || index === -1) return false;
     flights.splice(index, 1);
     this.options.clock.cancel(entry.timer);
     this.pendingFlights -= 1;
     this.dropKeyIfIdle(key);
+    return true;
+  }
+
+  private expireFlight(key: string, entry: PendingFlight<F, S>, cause: UnclaimedCause): void {
+    if (!this.takeFlight(key, entry)) return;
     this.options.onUnclaimedFlight({ flight: entry.flight, ordinal: entry.ordinal, cause });
   }
 
@@ -298,7 +383,7 @@ export class LeaderFollowerMatcher<F> {
     }
   }
 
-  private removeClaim(key: string, claim: PendingClaim<F>): void {
+  private removeClaim(key: string, claim: PendingClaim<F, S>): void {
     const claims = this.queuesByKey.get(key)?.claims;
     const index = claims?.indexOf(claim) ?? -1;
     if (!claims || index === -1) return;
@@ -307,7 +392,7 @@ export class LeaderFollowerMatcher<F> {
     this.dropKeyIfIdle(key);
   }
 
-  private queuesFor(key: string): KeyQueues<F> {
+  private queuesFor(key: string): KeyQueues<F, S> {
     let queues = this.queuesByKey.get(key);
     if (!queues) {
       queues = { flights: [], claims: [] };

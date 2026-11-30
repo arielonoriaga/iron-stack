@@ -565,6 +565,10 @@ export class EffectLedger<T extends DebuggerTarget = WebContents> {
     return state.targetTypeBySession.get(sessionId) ?? 'other';
   }
 
+  gestureSeqNow(tabId: string): number | null {
+    return this.currentGestureSeq(tabId, this.now());
+  }
+
   private currentGestureSeq(tabId: string, tsMs: number): number | null {
     const gesture = this.lastGestureByTab.get(tabId);
     return gesture && tsMs - gesture.tsMs <= GESTURE_ATTRIBUTION_WINDOW_MS ? gesture.seq : null;
