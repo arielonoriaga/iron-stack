@@ -55,6 +55,7 @@ export interface EffectEntry {
   readonly gestureSeq: number | null;
   readonly tsMs: number;
   readonly satisfiedByDedup: boolean;
+  readonly blockedByPolicy: boolean;
 }
 
 export type PublicEffectEntry = Omit<EffectEntry, 'canonicalKey'> & { readonly keyId: string };
@@ -70,7 +71,7 @@ export function toPublicEffectEntry(entry: EffectEntry): PublicEffectEntry {
   return { ...rest, keyId: opaqueEffectKeyId(entry) };
 }
 
-export type EffectObservation = Omit<EffectEntry, 'ordinal' | 'satisfiedByDedup'> & {
+export type EffectObservation = Omit<EffectEntry, 'ordinal' | 'satisfiedByDedup' | 'blockedByPolicy'> & {
   readonly requestRef?: string;
 };
 
@@ -138,6 +139,14 @@ interface TabLedger {
   dropped: number;
 }
 
+function replaceEntry(ledger: TabLedger, previous: EffectEntry, next: EffectEntry, requestRef: string): void {
+  const at = ledger.entries.lastIndexOf(previous);
+  if (at !== -1) ledger.entries[at] = next;
+  ledger.refByEntry.delete(previous);
+  ledger.refByEntry.set(next, requestRef);
+  ledger.entryByRef.set(requestRef, next);
+}
+
 export interface EffectTabSnapshot {
   readonly tabId: string;
   readonly entries: readonly EffectEntry[];
@@ -147,6 +156,7 @@ export interface EffectTabSnapshot {
 export class EffectLedgerStore {
   private readonly tabs = new Map<string, TabLedger>();
   private readonly expectedKeyByPendingSatisfiedRef = new Map<string, string | undefined>();
+  private readonly pendingBlockedRefs = new Set<string>();
   private keyMismatchesWithDedup = 0;
 
   constructor(private readonly maxEntriesPerTab = DEFAULT_MAX_ENTRIES_PER_TAB) {}
@@ -181,10 +191,12 @@ export class EffectLedgerStore {
       this.countKeyMismatch(this.expectedKeyByPendingSatisfiedRef.get(requestRef!), fields.canonicalKey);
       this.expectedKeyByPendingSatisfiedRef.delete(requestRef!);
     }
+    const blockedByPolicy = requestRef !== undefined && this.pendingBlockedRefs.delete(requestRef);
     const entry: EffectEntry = Object.freeze({
       ...fields,
       ordinal: this.nextOrdinal(ledger, fields.pane, fields.canonicalKey),
       satisfiedByDedup,
+      blockedByPolicy,
     });
     ledger.entries.push(entry);
     if (requestRef !== undefined) {
@@ -230,18 +242,30 @@ export class EffectLedgerStore {
       if (!entry) continue;
       if (entry.satisfiedByDedup) return true;
       this.countKeyMismatch(expectedCanonicalKey, entry.canonicalKey);
-      const satisfied: EffectEntry = Object.freeze({ ...entry, satisfiedByDedup: true });
-      const at = ledger.entries.lastIndexOf(entry);
-      if (at !== -1) ledger.entries[at] = satisfied;
-      ledger.refByEntry.delete(entry);
-      ledger.refByEntry.set(satisfied, requestRef);
-      ledger.entryByRef.set(requestRef, satisfied);
+      replaceEntry(ledger, entry, Object.freeze({ ...entry, satisfiedByDedup: true }), requestRef);
       return true;
     }
     this.expectedKeyByPendingSatisfiedRef.set(requestRef, expectedCanonicalKey);
     if (this.expectedKeyByPendingSatisfiedRef.size > MAX_PENDING_SATISFIED_REFS) {
       const oldest = this.expectedKeyByPendingSatisfiedRef.keys().next().value;
       if (oldest !== undefined) this.expectedKeyByPendingSatisfiedRef.delete(oldest);
+    }
+    return false;
+  }
+
+  markBlockedByPolicy(requestRef: string): boolean {
+    for (const ledger of this.tabs.values()) {
+      const entry = ledger.entryByRef.get(requestRef);
+      if (!entry) continue;
+      if (!entry.blockedByPolicy) {
+        replaceEntry(ledger, entry, Object.freeze({ ...entry, blockedByPolicy: true }), requestRef);
+      }
+      return true;
+    }
+    this.pendingBlockedRefs.add(requestRef);
+    if (this.pendingBlockedRefs.size > MAX_PENDING_SATISFIED_REFS) {
+      const oldest = this.pendingBlockedRefs.values().next().value;
+      if (oldest !== undefined) this.pendingBlockedRefs.delete(oldest);
     }
     return false;
   }
@@ -253,6 +277,7 @@ export class EffectLedgerStore {
   resetAll(): void {
     this.tabs.clear();
     this.expectedKeyByPendingSatisfiedRef.clear();
+    this.pendingBlockedRefs.clear();
   }
 
   tabIds(): string[] {
@@ -270,6 +295,7 @@ export interface EffectCounts {
   readonly portraitUpstream: number;
   readonly sharedUpstream: number;
   readonly satisfiedByDedup: number;
+  readonly blockedByPolicy: number;
   readonly duplicateUpstream: number;
 }
 
@@ -314,10 +340,11 @@ interface MutableCounts {
   portraitUpstream: number;
   sharedUpstream: number;
   satisfiedByDedup: number;
+  blockedByPolicy: number;
 }
 
 function emptyCounts(): MutableCounts {
-  return { landscapeUpstream: 0, portraitUpstream: 0, sharedUpstream: 0, satisfiedByDedup: 0 };
+  return { landscapeUpstream: 0, portraitUpstream: 0, sharedUpstream: 0, satisfiedByDedup: 0, blockedByPolicy: 0 };
 }
 
 function tally<K>(groups: Map<K, MutableCounts>, groupKey: K, entry: EffectEntry): void {
@@ -326,7 +353,8 @@ function tally<K>(groups: Map<K, MutableCounts>, groupKey: K, entry: EffectEntry
     counts = emptyCounts();
     groups.set(groupKey, counts);
   }
-  if (entry.satisfiedByDedup) counts.satisfiedByDedup += 1;
+  if (entry.blockedByPolicy) counts.blockedByPolicy += 1;
+  else if (entry.satisfiedByDedup) counts.satisfiedByDedup += 1;
   else if (entry.pane === EFFECT_PANE.landscape) counts.landscapeUpstream += 1;
   else if (entry.pane === EFFECT_PANE.portrait) counts.portraitUpstream += 1;
   else counts.sharedUpstream += 1;
@@ -343,6 +371,7 @@ function sumCounts(groups: Iterable<MutableCounts>): EffectCounts {
     total.portraitUpstream += c.portraitUpstream;
     total.sharedUpstream += c.sharedUpstream;
     total.satisfiedByDedup += c.satisfiedByDedup;
+    total.blockedByPolicy += c.blockedByPolicy;
     total.duplicateUpstream += duplicateUpstreamCount(c.landscapeUpstream, c.portraitUpstream);
   }
   return total;

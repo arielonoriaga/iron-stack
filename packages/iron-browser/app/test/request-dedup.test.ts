@@ -8,43 +8,18 @@ import {
   type DebuggerTarget,
 } from '../src/main/debugger-coordinator';
 import {
+  FOLLOWER_POLICY,
   MAX_QUEUED_PER_KEY,
   MAX_TOTAL_BUFFERED_BYTES,
   MAX_TOTAL_SLOTS,
   RequestDedupMiddleware,
   type DedupViewportContext,
+  type DivergenceReport,
+  type FollowerDeadlinePolicy,
   type SlotClock,
-  type SlotTimer,
 } from '../src/main/request-dedup';
+import { ManualSlotClock } from './manual-slot-clock';
 
-class ManualSlotClock implements SlotClock {
-  private current = 1_000_000;
-  private readonly pending = new Map<number, { at: number; fn: () => void }>();
-  private nextId = 1;
-
-  now(): number {
-    return this.current;
-  }
-
-  schedule(fn: () => void, ms: number): SlotTimer {
-    const id = this.nextId++;
-    this.pending.set(id, { at: this.current + ms, fn });
-    return id;
-  }
-
-  cancel(timer: SlotTimer): void {
-    this.pending.delete(timer as number);
-  }
-
-  advance(ms: number): void {
-    this.current += ms;
-    const due = [...this.pending.entries()].filter(([, t]) => t.at <= this.current).sort((a, b) => a[1].at - b[1].at);
-    for (const [id, timer] of due) {
-      this.pending.delete(id);
-      timer.fn();
-    }
-  }
-}
 import {
   buildDedupCacheKey,
   canonicalizeDiscriminatingHeaders,
@@ -1771,5 +1746,458 @@ describe('R2 RequestDedupMiddleware Mock-CDP Integration (src/main/request-dedup
     await flushMicrotasks();
     expect(dedup.getActiveSlotCount()).toBe(0);
     expect(dedup.getTabDedupCount('tab-1')).toBe(0);
+  });
+});
+
+
+describe('P2 leader-mode replication (src/main/request-dedup.ts)', () => {
+  const disposables: Array<{ dispose(): void }> = [];
+
+  afterEach(() => {
+    while (disposables.length > 0) {
+      disposables.pop()?.dispose();
+    }
+  });
+
+  async function setupLeaderRig(opts?: { followerPolicy?: FollowerDeadlinePolicy; followerDeadlineMs?: number }) {
+    const clock = new ManualSlotClock();
+    const coordinator = new DebuggerCoordinator();
+    const leader = new FakeWebContents();
+    const follower = new FakeWebContents();
+    const replication = (role: 'leader' | 'follower') => ({
+      role,
+      followerPolicy: opts?.followerPolicy ?? 'fail-closed',
+      followerDeadlineMs: opts?.followerDeadlineMs ?? 8000,
+    });
+    const contexts = new Map<number, DedupViewportContext<FakeWebContents>>([
+      [leader.id, { tabId: 'tab-L', active: true, pairedWc: follower, getOrigin: (w) => w.origin, getMainFrameId: (w) => w.mainFrameId, leaderReplication: replication('leader') }],
+      [follower.id, { tabId: 'tab-L', active: true, pairedWc: leader, getOrigin: (w) => w.origin, getMainFrameId: (w) => w.mainFrameId, leaderReplication: replication('follower') }],
+    ]);
+    const divergences: DivergenceReport[] = [];
+    const blocked: Array<{ wcId: number; networkId: string }> = [];
+    const dedup = new RequestDedupMiddleware<FakeWebContents>(coordinator, {
+      resolveViewportContext: (wcId) => contexts.get(wcId) ?? null,
+      onDivergence: (report) => divergences.push(report),
+      onFollowerBlocked: (wcId, networkId) => blocked.push({ wcId, networkId }),
+      clock,
+    });
+    disposables.push(dedup);
+    let responseSeq = 0;
+    leader.debugger.commandHandler = async (method) => {
+      if (method === CDP_FETCH.getResponseBody) {
+        responseSeq += 1;
+        return { body: JSON.stringify({ leaderResponse: responseSeq }), base64Encoded: false };
+      }
+      return {};
+    };
+    await dedup.setViewportEnabled(leader, true);
+    await dedup.setViewportEnabled(follower, true);
+    return { clock, leader, follower, contexts, dedup, divergences, blocked };
+  }
+
+  const CDP_FETCH = {
+    continueRequest: 'Fetch.continueRequest',
+    fulfillRequest: 'Fetch.fulfillRequest',
+    failRequest: 'Fetch.failRequest',
+    getResponseBody: 'Fetch.getResponseBody',
+  } as const;
+
+  const commandsFor = (wc: FakeWebContents, method: string) =>
+    wc.debugger.commands.filter((c) => c.method === method).map((c) => c.params?.requestId);
+
+  const fulfilledBodies = (wc: FakeWebContents) =>
+    wc.debugger.commands
+      .filter((c) => c.method === CDP_FETCH.fulfillRequest)
+      .map((c) => JSON.parse(Buffer.from(String(c.params?.body ?? ''), 'base64').toString('utf8')));
+
+  async function leaderFlight(wc: FakeWebContents, id: string, postData: string, respond = true): Promise<void> {
+    emitRequestPaused(wc, { requestId: id, networkId: 'n-' + id, postData });
+    await flushMicrotasks();
+    if (respond) {
+      emitResponsePaused(wc, { requestId: id, networkId: 'n-' + id, responseStatusCode: 200 });
+      await flushMicrotasks();
+    }
+  }
+
+  async function followerRequest(wc: FakeWebContents, id: string, postData: string): Promise<void> {
+    emitRequestPaused(wc, { requestId: id, networkId: 'n-' + id, postData });
+    await flushMicrotasks();
+  }
+
+  function navigateMainFrame(wc: FakeWebContents, url = ''): void {
+    wc.debugger.emit('message', {}, 'Page.frameNavigated', { frame: { id: wc.mainFrameId, url } });
+  }
+
+  test('L-01: double click issues exactly two leader mutations upstream and fulfils the follower by occurrence ordinal', async () => {
+    const { leader, follower, divergences } = await setupLeaderRig();
+    await leaderFlight(leader, 'l1', '{"bet":10}');
+    await leaderFlight(leader, 'l2', '{"bet":10}');
+    await followerRequest(follower, 'f1', '{"bet":10}');
+    await followerRequest(follower, 'f2', '{"bet":10}');
+
+    expect(commandsFor(leader, CDP_FETCH.continueRequest)).toEqual(['l1', 'l2']);
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual(['f1', 'f2']);
+    expect(fulfilledBodies(follower)).toEqual([{ leaderResponse: 1 }, { leaderResponse: 2 }]);
+    expect(divergences).toEqual([]);
+  });
+
+  test('L-02: a faster follower waits for the leader flight instead of going upstream', async () => {
+    const { clock, leader, follower, divergences } = await setupLeaderRig();
+    await followerRequest(follower, 'f1', '{"pin":"1234"}');
+    clock.advance(4000);
+    await flushMicrotasks();
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual([]);
+
+    await leaderFlight(leader, 'l1', '{"pin":"1234"}');
+    await flushMicrotasks();
+    expect(commandsFor(leader, CDP_FETCH.continueRequest)).toEqual(['l1']);
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual(['f1']);
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(divergences).toEqual([]);
+  });
+
+  test('L-03: heartbeat ticks drifting 5 s either way match by key and ordinal, never by TTL', async () => {
+    for (const followerLeadsByMs of [5000, -5000]) {
+      const { clock, leader, follower, divergences } = await setupLeaderRig();
+      const ticks = [1, 2, 3, 4, 5];
+      const events: Array<{ at: number; run: () => Promise<void> }> = [];
+      for (const beat of ticks) {
+        const leaderAt = beat * 2000 + 5000;
+        events.push({ at: leaderAt, run: () => leaderFlight(leader, 'l' + beat, JSON.stringify({ beat })) });
+        events.push({ at: leaderAt - followerLeadsByMs, run: () => followerRequest(follower, 'f' + beat, JSON.stringify({ beat })) });
+      }
+      events.sort((a, b) => a.at - b.at);
+      let now = 0;
+      for (const e of events) {
+        clock.advance(e.at - now);
+        now = e.at;
+        await e.run();
+      }
+      await flushMicrotasks();
+
+      expect(commandsFor(leader, CDP_FETCH.continueRequest)).toEqual(['l1', 'l2', 'l3', 'l4', 'l5']);
+      expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+      expect(commandsFor(follower, CDP_FETCH.fulfillRequest).sort()).toEqual(['f1', 'f2', 'f3', 'f4', 'f5']);
+      expect(divergences).toEqual([]);
+    }
+  });
+
+  test('L-04: an unmatched follower mutation is blocked by fail-closed and reported once as divergence', async () => {
+    const { clock, follower, divergences, blocked } = await setupLeaderRig({ followerPolicy: 'fail-closed', followerDeadlineMs: 8000 });
+    await followerRequest(follower, 'f-only', '{"portraitOnly":true}');
+    clock.advance(7999);
+    await flushMicrotasks();
+    expect(follower.debugger.commands.some((c) => c.method === CDP_FETCH.failRequest)).toBe(false);
+
+    clock.advance(1);
+    await flushMicrotasks();
+    const failed = follower.debugger.commands.filter((c) => c.method === CDP_FETCH.failRequest);
+    expect(failed.map((c) => c.params)).toEqual([{ requestId: 'f-only', errorReason: 'BlockedByClient' }]);
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(blocked).toEqual([{ wcId: follower.id, networkId: 'n-f-only' }]);
+    expect(divergences.map((d) => ({ tabId: d.tabId, reason: d.reason, policy: d.policy, ordinal: d.ordinal, method: d.method }))).toEqual([
+      { tabId: 'tab-L', reason: 'no-leader-flight-by-deadline', policy: 'fail-closed', ordinal: 1, method: 'POST' },
+    ]);
+  });
+
+  test('L-05: fail-open lets the unmatched follower mutation go upstream and still reports divergence', async () => {
+    const { clock, follower, divergences, blocked } = await setupLeaderRig({ followerPolicy: 'fail-open', followerDeadlineMs: 3000 });
+    await followerRequest(follower, 'f-only', '{"portraitOnly":true}');
+    clock.advance(3000);
+    await flushMicrotasks();
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual(['f-only']);
+    expect(follower.debugger.commands.some((c) => c.method === CDP_FETCH.failRequest)).toBe(false);
+    expect(divergences.map((d) => d.policy)).toEqual(['fail-open']);
+    expect(blocked).toEqual([]);
+  });
+
+  test('L-06: a leader 500 is replayed to the follower under fail-closed instead of blocking it', async () => {
+    const { leader, follower, divergences } = await setupLeaderRig();
+    emitRequestPaused(leader, { requestId: 'l1', networkId: 'n-l1', postData: '{"bet":1}' });
+    await flushMicrotasks();
+    emitResponsePaused(leader, { requestId: 'l1', networkId: 'n-l1', responseStatusCode: 500 });
+    await flushMicrotasks();
+    await followerRequest(follower, 'f1', '{"bet":1}');
+    await flushMicrotasks();
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(commandsFor(follower, CDP_FETCH.failRequest)).toEqual([]);
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual(['f1']);
+    expect(divergences).toEqual([]);
+  });
+
+  test('L-07: main-frame navigation of each pane and clearTabSlots start a new epoch and report the dropped leader flight', async () => {
+    const RESTART = { navigation: 'navigation', clearTabSlots: 'clearTabSlots' } as const;
+    for (const restart of Object.values(RESTART)) {
+      const { leader, follower, dedup, divergences } = await setupLeaderRig();
+      await leaderFlight(leader, 'stale', '{"init":1}');
+      if (restart === RESTART.navigation) {
+        navigateMainFrame(leader);
+        navigateMainFrame(follower);
+      } else {
+        dedup.clearTabSlots('tab-L');
+      }
+      await leaderFlight(leader, 'fresh', '{"init":1}');
+      await followerRequest(follower, 'f1', '{"init":1}');
+      expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual(['f1']);
+      expect(fulfilledBodies(follower)).toEqual([{ leaderResponse: 2 }]);
+      expect(divergences.map((d) => ({ reason: d.reason, wcId: d.wcId }))).toEqual([{ reason: 'leader-flight-unclaimed', wcId: leader.id }]);
+    }
+  });
+
+  test('L-08: a follower request still waiting when dedup is switched off continues upstream and reports divergence', async () => {
+    const { follower, contexts, dedup, divergences } = await setupLeaderRig();
+    await followerRequest(follower, 'f1', '{"bet":3}');
+    contexts.get(follower.id)!.active = false;
+    dedup.clearTabSlots('tab-L');
+    await flushMicrotasks();
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual(['f1']);
+    expect(divergences.map((d) => d.reason)).toEqual(['replication-disabled']);
+  });
+
+  async function leaderResponds(wc: FakeWebContents, id: string, status: number): Promise<void> {
+    emitResponsePaused(wc, { requestId: id, networkId: 'n-' + id, responseStatusCode: status });
+    await flushMicrotasks();
+  }
+
+  const fulfilledStatuses = (wc: FakeWebContents) =>
+    wc.debugger.commands.filter((c) => c.method === CDP_FETCH.fulfillRequest).map((c) => c.params?.responseCode);
+
+  const failedReasons = (wc: FakeWebContents) =>
+    wc.debugger.commands.filter((c) => c.method === CDP_FETCH.failRequest).map((c) => c.params?.errorReason);
+
+  test('X1: a leader response slower than the 8 s in-flight timer still answers the follower and is never re-issued', async () => {
+    for (const followerPolicy of ['fail-open', 'fail-closed'] as const) {
+      const { clock, leader, follower, divergences } = await setupLeaderRig({ followerPolicy, followerDeadlineMs: 30000 });
+      await leaderFlight(leader, 'l1', '{"bet":10}', false);
+      clock.advance(1000);
+      await followerRequest(follower, 'f1', '{"bet":10}');
+      clock.advance(9000);
+      await flushMicrotasks();
+      expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+      expect(commandsFor(follower, CDP_FETCH.failRequest)).toEqual([]);
+
+      await leaderResponds(leader, 'l1', 200);
+      expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual(['f1']);
+      expect(fulfilledBodies(follower)).toEqual([{ leaderResponse: 1 }]);
+      expect(divergences).toEqual([]);
+    }
+  });
+
+  test('X2: a follower-only reload starts a new tab epoch and the next click is answered by the leader, not re-issued', async () => {
+    const { leader, follower, divergences } = await setupLeaderRig({ followerPolicy: 'fail-open' });
+    await leaderFlight(leader, 'l1', '{"bet":10}');
+    await followerRequest(follower, 'f1', '{"bet":10}');
+    navigateMainFrame(follower);
+    await leaderFlight(leader, 'l2', '{"bet":10}');
+    await followerRequest(follower, 'f2', '{"bet":10}');
+    expect(commandsFor(leader, CDP_FETCH.continueRequest)).toEqual(['l1', 'l2']);
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(fulfilledBodies(follower)).toEqual([{ leaderResponse: 1 }, { leaderResponse: 2 }]);
+    expect(divergences).toEqual([]);
+  });
+
+  test('X3: a matched follower mirrors the leader 4xx/5xx instead of going upstream under fail-open', async () => {
+    for (const status of [502, 500, 429, 403]) {
+      const { leader, follower, divergences } = await setupLeaderRig({ followerPolicy: 'fail-open' });
+      await leaderFlight(leader, 'l1', '{"bet":10}', false);
+      await leaderResponds(leader, 'l1', status);
+      await followerRequest(follower, 'f1', '{"bet":10}');
+      expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+      expect(fulfilledStatuses(follower)).toEqual([status]);
+      expect(fulfilledBodies(follower)).toEqual([{ leaderResponse: 1 }]);
+      expect(divergences).toEqual([]);
+    }
+  });
+
+  test('X3b: a leader network error is mirrored as the same follower network error', async () => {
+    const { leader, follower, divergences, blocked } = await setupLeaderRig({ followerPolicy: 'fail-open' });
+    await leaderFlight(leader, 'l1', '{"bet":10}', false);
+    emitResponsePaused(leader, { requestId: 'l1', networkId: 'n-l1', responseErrorReason: 'ConnectionReset' });
+    await flushMicrotasks();
+    await followerRequest(follower, 'f1', '{"bet":10}');
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(failedReasons(follower)).toEqual(['ConnectionReset']);
+    expect(blocked).toEqual([{ wcId: follower.id, networkId: 'n-f1' }]);
+    expect(divergences).toEqual([]);
+  });
+
+  test('X3c: a leader outcome that cannot be mirrored fails the follower and reports divergence, never upstream', async () => {
+    const OUTCOME = { redirect: 'redirect', canceled: 'canceled' } as const;
+    for (const outcome of Object.values(OUTCOME)) {
+      const { leader, follower, divergences } = await setupLeaderRig({ followerPolicy: 'fail-open' });
+      await leaderFlight(leader, 'l1', '{"bet":10}', false);
+      if (outcome === OUTCOME.redirect) {
+        await leaderResponds(leader, 'l1', 302);
+      } else {
+        leader.debugger.emit('message', {}, 'Network.loadingFailed', { requestId: 'n-l1', canceled: true });
+        await flushMicrotasks();
+      }
+      await followerRequest(follower, 'f1', '{"bet":10}');
+      expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+      expect(failedReasons(follower)).toEqual(['Failed']);
+      expect(divergences.map((d) => d.reason)).toEqual(['leader-outcome-not-mirrorable']);
+    }
+  });
+
+  test('X4: an unclaimed leader flight goes stale after the follower deadline and never answers a later click', async () => {
+    const { clock, leader, follower, divergences } = await setupLeaderRig({ followerDeadlineMs: 1000 });
+    await leaderFlight(leader, 'lx', '{"bet":10}');
+    clock.advance(1001);
+    await flushMicrotasks();
+    expect(divergences.map((d) => ({ reason: d.reason, wcId: d.wcId }))).toEqual([
+      { reason: 'leader-flight-unclaimed', wcId: leader.id },
+    ]);
+    await leaderFlight(leader, 'l1', '{"bet":10}');
+    await followerRequest(follower, 'f1', '{"bet":10}');
+    expect(fulfilledBodies(follower)).toEqual([{ leaderResponse: 2 }]);
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+  });
+
+  test('X5: a leader-only navigation starts a new tab epoch shared by the follower', async () => {
+    const { clock, leader, follower, divergences } = await setupLeaderRig({ followerPolicy: 'fail-open', followerDeadlineMs: 1000 });
+    await leaderFlight(leader, 'l1', '{"bet":10}');
+    await followerRequest(follower, 'f1', '{"bet":10}');
+    navigateMainFrame(leader);
+    await leaderFlight(leader, 'l2', '{"bet":10}');
+    await followerRequest(follower, 'f2', '{"bet":10}');
+    clock.advance(1100);
+    await flushMicrotasks();
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(fulfilledBodies(follower)).toEqual([{ leaderResponse: 1 }, { leaderResponse: 2 }]);
+    expect(divergences).toEqual([]);
+  });
+
+  test('E-01: a leader flight from an earlier epoch never answers a follower request of the next epoch', async () => {
+    const { clock, leader, follower, divergences, blocked } = await setupLeaderRig({ followerDeadlineMs: 1000 });
+    await leaderFlight(leader, 'l-old', '{"bet":10}');
+    navigateMainFrame(follower);
+    await followerRequest(follower, 'f1', '{"bet":10}');
+    clock.advance(1000);
+    await flushMicrotasks();
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual([]);
+    expect(failedReasons(follower)).toEqual(['BlockedByClient']);
+    expect(blocked).toEqual([{ wcId: follower.id, networkId: 'n-f1' }]);
+    expect(divergences.map((d) => d.reason)).toEqual(['leader-flight-unclaimed', 'no-leader-flight-by-deadline']);
+  });
+
+  test('E-02: the second pane of a mirrored navigation joins the epoch the first pane opened', async () => {
+    const { clock, leader, follower, divergences } = await setupLeaderRig();
+    navigateMainFrame(leader);
+    await leaderFlight(leader, 'l-init', '{"init":1}');
+    clock.advance(200);
+    navigateMainFrame(follower);
+    await followerRequest(follower, 'f-init', '{"init":1}');
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual(['f-init']);
+    expect(divergences).toEqual([]);
+  });
+
+  test('F5: a follower mutation that would bypass the matcher is reported and blocked under fail-closed', async () => {
+    const BYPASS = { iframe: 'iframe', ineligible: 'ineligible', disabled: 'disabled' } as const;
+    for (const followerPolicy of Object.values(FOLLOWER_POLICY)) {
+      for (const bypass of Object.values(BYPASS)) {
+        const { follower, dedup, divergences } = await setupLeaderRig({ followerPolicy });
+        if (bypass === BYPASS.disabled) {
+          await dedup.setViewportEnabled(follower, false);
+        }
+        emitRequestPaused(follower, {
+          requestId: 'f1',
+          networkId: 'n-f1',
+          frameId: bypass === BYPASS.iframe ? 'frame-child' : undefined,
+          postData: '--b',
+          headers: bypass === BYPASS.ineligible ? { 'content-type': 'multipart/form-data; boundary=b' } : undefined,
+        });
+        await flushMicrotasks();
+        expect(divergences.map((d) => d.reason)).toEqual(['follower-uninstrumented']);
+        if (followerPolicy === FOLLOWER_POLICY.failClosed) {
+          expect(failedReasons(follower)).toEqual(['BlockedByClient']);
+          expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+        } else {
+          expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual(['f1']);
+        }
+      }
+    }
+  });
+
+  test('F5b: leader bypasses and follower reads that skip the matcher pass through without divergence', async () => {
+    const { leader, follower, divergences } = await setupLeaderRig();
+    emitRequestPaused(leader, { requestId: 'l1', networkId: 'n-l1', frameId: 'frame-child', postData: '{"a":1}' });
+    emitRequestPaused(follower, { requestId: 'f1', networkId: 'n-f1', frameId: 'frame-child', method: 'GET' });
+    await flushMicrotasks();
+    expect(commandsFor(leader, CDP_FETCH.continueRequest)).toEqual(['l1']);
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual(['f1']);
+    expect(divergences).toEqual([]);
+  });
+
+  function expectAnsweredByTheLeaderFlightOnly(follower: FakeWebContents, divergences: DivergenceReport[]): void {
+    expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+    expect(commandsFor(follower, CDP_FETCH.failRequest)).toEqual([]);
+    expect(fulfilledBodies(follower)).toEqual([{ leaderResponse: 1 }]);
+    expect(divergences).toEqual([]);
+  }
+
+  test('P-01: a mirrored navigation whose follower commits 3.5 s after the leader keeps the load-time flight', async () => {
+    for (const followerPolicy of Object.values(FOLLOWER_POLICY)) {
+      const { clock, leader, follower, dedup, divergences } = await setupLeaderRig({ followerPolicy });
+      dedup.notePairedNavigation(leader, false);
+      navigateMainFrame(leader, 'https://app.example.com/lobby');
+      await leaderFlight(leader, 'l1', '{"load":1}');
+      clock.advance(3500);
+      navigateMainFrame(follower, 'https://app.example.com/m/lobby');
+      await followerRequest(follower, 'f1', '{"load":1}');
+      clock.advance(9000);
+      await flushMicrotasks();
+      expectAnsweredByTheLeaderFlightOnly(follower, divergences);
+    }
+  });
+
+  test('P-02: a mirrored navigation whose follower commits 3.5 s before the leader answers the waiting follower', async () => {
+    for (const followerPolicy of Object.values(FOLLOWER_POLICY)) {
+      const { clock, leader, follower, dedup, divergences } = await setupLeaderRig({ followerPolicy });
+      dedup.notePairedNavigation(follower, false);
+      navigateMainFrame(follower, 'https://app.example.com/m/lobby');
+      await followerRequest(follower, 'f1', '{"load":1}');
+      clock.advance(3500);
+      await flushMicrotasks();
+      navigateMainFrame(leader, 'https://app.example.com/lobby');
+      await leaderFlight(leader, 'l1', '{"load":1}');
+      clock.advance(9000);
+      await flushMicrotasks();
+      expectAnsweredByTheLeaderFlightOnly(follower, divergences);
+    }
+  });
+
+  test('P-03: a leader POST followed by its own navigation still answers the lagging follower', async () => {
+    for (const followerPolicy of Object.values(FOLLOWER_POLICY)) {
+      for (const leaderAnsweredBeforeNavigating of [true, false]) {
+        const { clock, leader, follower, divergences } = await setupLeaderRig({ followerPolicy });
+        await leaderFlight(leader, 'l1', '{"bet":10}', leaderAnsweredBeforeNavigating);
+        navigateMainFrame(leader, 'https://app.example.com/receipt');
+        clock.advance(300);
+        await followerRequest(follower, 'f1', '{"bet":10}');
+        clock.advance(9000);
+        await flushMicrotasks();
+        expect(commandsFor(follower, CDP_FETCH.continueRequest)).toEqual([]);
+        expect(commandsFor(follower, CDP_FETCH.failRequest)).toEqual([]);
+        if (!leaderAnsweredBeforeNavigating) await leaderResponds(leader, 'l1', 200);
+        expect(fulfilledBodies(follower)).toEqual([{ leaderResponse: 1 }]);
+        expect(divergences).toEqual([]);
+      }
+    }
+  });
+
+  test('P-04: a follower request from its new document never claims a pre-navigation leader flight', async () => {
+    const { clock, leader, follower, dedup, divergences, blocked } = await setupLeaderRig({ followerDeadlineMs: 1000 });
+    await leaderFlight(leader, 'l-old', '{"bet":10}');
+    dedup.notePairedNavigation(leader, false);
+    navigateMainFrame(leader, 'https://app.example.com/next');
+    navigateMainFrame(follower, 'https://app.example.com/next');
+    await followerRequest(follower, 'f1', '{"bet":10}');
+    clock.advance(1000);
+    await flushMicrotasks();
+    expect(commandsFor(follower, CDP_FETCH.fulfillRequest)).toEqual([]);
+    expect(blocked).toEqual([{ wcId: follower.id, networkId: 'n-f1' }]);
+    expect(divergences.map((d) => d.reason)).toEqual(['leader-flight-unclaimed', 'no-leader-flight-by-deadline']);
   });
 });

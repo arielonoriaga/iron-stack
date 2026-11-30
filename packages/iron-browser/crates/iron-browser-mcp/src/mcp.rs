@@ -279,7 +279,16 @@ pub fn definitions(hard_max_bytes: usize) -> Value {
                     "landscape_preset": {"type": "string", "maxLength": 64},
                     "portrait_size": dims,
                     "landscape_size": dims,
-                    "background": {"type": "boolean", "default": false}
+                    "background": {"type": "boolean", "default": false},
+                    "dedup": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "mode": {"type": "string", "enum": ["symmetric", "leader"], "default": "symmetric"},
+                            "follower_policy": {"type": "string", "enum": ["fail-closed", "fail-open"], "default": "fail-closed"},
+                            "follower_deadline_ms": {"type": "integer", "minimum": 100, "maximum": 30000, "default": 8000}
+                        }
+                    }
                 }
             }
         }),
@@ -1259,6 +1268,11 @@ mod tests {
             (
                 "browser_open",
                 json!({"url": "https://example.com", "portrait_size": {"width": 390, "height": 844, "extra": 1}}),
+                "extra",
+            ),
+            (
+                "browser_open",
+                json!({"url": "https://example.com", "dedup": {"mode": "leader", "extra": 1}}),
                 "extra",
             ),
             ("browser_metrics", json!({"extra": true}), "extra"),

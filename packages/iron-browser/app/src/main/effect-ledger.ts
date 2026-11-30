@@ -208,6 +208,11 @@ export class EffectLedger<T extends DebuggerTarget = WebContents> {
     );
   }
 
+  markBlockedByPolicy(wcId: number, networkRequestId: string): void {
+    if (!this.viewports.has(wcId)) return;
+    this.store.markBlockedByPolicy(this.requestRef(wcId, networkRequestId));
+  }
+
   disposeWebContents(wcId: number): void {
     const state = this.viewports.get(wcId);
     if (!state) return;

@@ -17,6 +17,7 @@ import {
   viewportWebPreferences,
   type CapturePaintHold,
 } from './offscreen-capture';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { StructuredLogger } from './diagnostics';
@@ -54,6 +55,7 @@ import type {
   ScreenshotStageError,
   SessionMode,
   ShellState,
+  TabDedupReplication,
   TabEmulationSummary,
   TabLoadError,
   TabSnapshot,
@@ -113,8 +115,16 @@ import { CdpFrameTraceSession } from './cdp-frame-trace';
 import { DebuggerCoordinator } from './debugger-coordinator';
 import { HeapProfilerManager, type HeapAction } from './heap-profiler';
 import { MirrorRelay, type MirrorViewportLookup } from './mirror-relay';
-import { RequestDedupMiddleware, type DedupViewportContext } from './request-dedup';
+import {
+  FOLLOWER_POLICY,
+  INFLIGHT_WAIT_TIMEOUT_MS,
+  REPLICATION_ROLE,
+  RequestDedupMiddleware,
+  type DedupViewportContext,
+  type DivergenceReport,
+} from './request-dedup';
 import { EffectLedger } from './effect-ledger';
+import { DEDUP_MODE } from '../shared/types';
 import { isWindowAttended, TelemetryService } from './telemetry';
 import {
   cleanupEmptyReservedDownload,
@@ -139,6 +149,11 @@ interface LaunchRedirectConvergence {
   converged: boolean;
 }
 
+const EFFECT_LEADER_PANE: ViewportRole = 'landscape';
+const LEDGERED_VIEW_MODE: ViewMode = 'dual';
+const DIVERGENCE_PATH_DIGEST_PREFIX = ' path#';
+const DIVERGENCE_PATH_DIGEST_HEX_CHARS = 16;
+
 interface ManagedTab {
   id: string;
   title: string;
@@ -148,6 +163,7 @@ interface ManagedTab {
   mirror: boolean;
   dedup: boolean;
   dedupCount: number;
+  dedupReplication: TabDedupReplication;
   session: SessionMode;
   sleeping: boolean;
   portraitPresetId: string;
@@ -178,6 +194,7 @@ export interface CreateTabOptions {
   mode?: ViewMode;
   mirror?: boolean;
   dedup?: boolean;
+  dedupReplication?: Partial<TabDedupReplication>;
   session?: SessionMode;
   sleeping?: boolean;
   portraitPresetId?: string;
@@ -428,9 +445,11 @@ export class TabManager implements MirrorViewportLookup {
       resolveViewportContext: (wcId) => this.resolveDedupContext(wcId),
       onReplayFulfilled: (wcId, networkRequestId, dedupIdentityKey) =>
         this.effectLedger.markSatisfiedByDedup(wcId, networkRequestId, dedupIdentityKey),
-      onViewportActivation: (wc, enabled) => {
-        void this.effectLedger.syncViewport(wc, enabled);
+      onViewportActivation: (wc) => {
+        void this.effectLedger.syncViewport(wc, this.isViewportLedgerObserved(wc.id));
       },
+      onDivergence: (report) => this.publishFollowerDivergence(report),
+      onFollowerBlocked: (wcId, networkId) => this.effectLedger.markBlockedByPolicy(wcId, networkId),
       onDedupIncrement: (wcId, countDelta) => {
         const hit = this.findTabAndRoleByWcId(wcId);
         if (!hit) return;
@@ -1796,6 +1815,15 @@ export class TabManager implements MirrorViewportLookup {
     );
   }
 
+  private isViewportLedgerObserved(wcId: number): boolean {
+    const hit = this.findTabAndRoleByWcId(wcId);
+    return hit !== null && !this.disposed && !hit.tab.sleeping && hit.tab.mode === LEDGERED_VIEW_MODE;
+  }
+
+  getTabSessionMode(tabId: string): SessionMode | null {
+    return this.tabs.find((t) => t.id === tabId)?.session ?? null;
+  }
+
   private findTabAndRoleByWcId(
     wcId: number,
   ): { tab: ManagedTab; role: ViewportRole; wc: WebContents; pairedWc: WebContents | null } | null {
@@ -1829,12 +1857,47 @@ export class TabManager implements MirrorViewportLookup {
   private resolveDedupContext(wcId: number): DedupViewportContext<WebContents> | null {
     const hit = this.findTabAndRoleByWcId(wcId);
     if (!hit) return null;
+    const replication = hit.tab.dedupReplication;
     return {
       tabId: hit.tab.id,
       active: this.isTabDedupActive(hit.tab),
       pairedWc: hit.pairedWc,
       getOrigin: (wc) => this.getOrigin(wc),
+      ...(replication.mode === DEDUP_MODE.leader
+        ? {
+            leaderReplication: {
+              role: hit.role === EFFECT_LEADER_PANE ? REPLICATION_ROLE.leader : REPLICATION_ROLE.follower,
+              followerPolicy: replication.followerPolicy,
+              followerDeadlineMs: replication.followerDeadlineMs,
+            },
+          }
+        : {}),
     };
+  }
+
+  private publishFollowerDivergence(report: DivergenceReport): void {
+    const hit = this.findTabAndRoleByWcId(report.wcId);
+    let endpoint = '';
+    try {
+      const parsed = new URL(report.url);
+      endpoint = parsed.origin + DIVERGENCE_PATH_DIGEST_PREFIX + crypto.createHash('sha256').update(parsed.pathname).digest('hex').slice(0, DIVERGENCE_PATH_DIGEST_HEX_CHARS);
+    } catch {
+      endpoint = '';
+    }
+    this.tabEventBus.publish({
+      tabId: report.tabId,
+      viewport: hit?.role ?? 'portrait',
+      domain: 'http_dedup',
+      kind: 'divergence',
+      summary: `${hit?.role ?? 'portrait'} ${report.method} ${endpoint} #${report.ordinal} diverged (${report.reason}, ${report.policy})`,
+      detail: JSON.stringify({
+        reason: report.reason,
+        policy: report.policy,
+        ordinal: report.ordinal,
+        method: report.method,
+        endpoint,
+      }),
+    });
   }
 
   private resolveWsMuxContext(wcId: number): WsMuxViewportContext | null {
@@ -2237,11 +2300,19 @@ export class TabManager implements MirrorViewportLookup {
     }
   }
 
+  private notePairedViewportLoad(wc: WebContents): void {
+    const paired = this.findTabAndRoleByWcId(wc.id)?.pairedWc;
+    if (!paired || paired.isDestroyed()) return;
+    const pairedAlreadyCommitted = !this.wcLoadStates.has(paired.id);
+    this.requestDedup.notePairedNavigation(paired, pairedAlreadyCommitted);
+  }
+
   private beginViewportLoad(
     wc: WebContents,
     opts: { attachedMidLoad?: boolean; armedForStop?: boolean } = {},
   ): Promise<boolean> {
     if (wc.isDestroyed()) return Promise.resolve(false);
+    if (!opts.attachedMidLoad) this.notePairedViewportLoad(wc);
     this.pendingErrorFinishWcIds.delete(wc.id);
     const prev = this.wcLoadStates.get(wc.id);
     if (prev) {
@@ -2815,6 +2886,11 @@ export class TabManager implements MirrorViewportLookup {
       mirror: opts.mirror ?? true,
       dedup: opts.dedup ?? true,
       dedupCount: 0,
+      dedupReplication: {
+        mode: opts.dedupReplication?.mode ?? DEDUP_MODE.symmetric,
+        followerPolicy: opts.dedupReplication?.followerPolicy ?? FOLLOWER_POLICY.failClosed,
+        followerDeadlineMs: opts.dedupReplication?.followerDeadlineMs ?? INFLIGHT_WAIT_TIMEOUT_MS,
+      },
       session: sessionMode,
       sleeping: opts.sleeping ?? false,
       portraitPresetId: portraitPreset.id,
@@ -3208,6 +3284,7 @@ export class TabManager implements MirrorViewportLookup {
     ) {
       tab.navSuppressUntil.portrait = now + NAV_MIRROR_SUPPRESS_MS;
       tab.navSuppressUrl.portrait = null;
+      this.requestDedup.notePairedNavigation(pWc, false);
       if (direction === 'back') {
         pWc.navigationHistory.goBack();
       } else {
@@ -6656,6 +6733,7 @@ export class TabManager implements MirrorViewportLookup {
         devtoolsTarget: tab.devtoolsTarget,
         audioSource: tab.audioSource,
         dedupCount: tab.dedupCount,
+        dedupReplication: { ...tab.dedupReplication },
         zoomFactor: tab.zoomFactor,
         loadError: tab.loadErrors.landscape ?? tab.loadErrors.portrait ?? null,
         viewportReport: this.buildTabViewportReport(tab),

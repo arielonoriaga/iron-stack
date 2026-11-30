@@ -182,12 +182,13 @@ describe('effect-ledger-core', () => {
 
     const summary = summarizeEffects(store.snapshot('tab-1'));
     const k1 = summary.keys.find((k) => k.keyId === opaqueEffectKeyId({ method: 'POST', url: 'https://app.example.com/api/spin', canonicalKey: 'k1' }))!;
-    expect(k1).toMatchObject({ landscapeUpstream: 2, portraitUpstream: 1, satisfiedByDedup: 1, duplicateUpstream: 1 });
+    expect(k1).toMatchObject({ landscapeUpstream: 2, portraitUpstream: 1, satisfiedByDedup: 1, blockedByPolicy: 0, duplicateUpstream: 1 });
     expect(summary.totals).toEqual({
       landscapeUpstream: 3,
       portraitUpstream: 3,
       sharedUpstream: 0,
       satisfiedByDedup: 1,
+      blockedByPolicy: 0,
       duplicateUpstream: 2,
       endpointDuplicates: 2,
       entries: 7,
@@ -195,9 +196,9 @@ describe('effect-ledger-core', () => {
       dropped: 0,
     });
     expect(summary.byTargetType).toEqual({
-      page: { landscapeUpstream: 2, portraitUpstream: 1, sharedUpstream: 0, satisfiedByDedup: 1, duplicateUpstream: 1 },
-      iframe: { landscapeUpstream: 1, portraitUpstream: 1, sharedUpstream: 0, satisfiedByDedup: 0, duplicateUpstream: 1 },
-      worker: { landscapeUpstream: 0, portraitUpstream: 1, sharedUpstream: 0, satisfiedByDedup: 0, duplicateUpstream: 0 },
+      page: { landscapeUpstream: 2, portraitUpstream: 1, sharedUpstream: 0, satisfiedByDedup: 1, blockedByPolicy: 0, duplicateUpstream: 1 },
+      iframe: { landscapeUpstream: 1, portraitUpstream: 1, sharedUpstream: 0, satisfiedByDedup: 0, blockedByPolicy: 0, duplicateUpstream: 1 },
+      worker: { landscapeUpstream: 0, portraitUpstream: 1, sharedUpstream: 0, satisfiedByDedup: 0, blockedByPolicy: 0, duplicateUpstream: 0 },
     });
     expect(summarizeEffects(store.snapshot('tab-1'), 1).keys).toHaveLength(1);
   });
@@ -388,12 +389,13 @@ describe('EffectLedger (main, via DebuggerCoordinator)', () => {
     expect(result.entries[4]!.keyId).toBe(
       opaqueEffectKeyId({ method: 'WS', url: 'ws://127.0.0.1:8080/sock', canonicalKey: wsFrameCanonicalKey('ws://127.0.0.1:8080/sock', '{"a":1,"b":2}') }),
     );
-    expect(result.summary.totals).toMatchObject({ landscapeUpstream: 3, portraitUpstream: 1, satisfiedByDedup: 1, duplicateUpstream: 1 });
+    expect(result.summary.totals).toMatchObject({ landscapeUpstream: 3, portraitUpstream: 1, satisfiedByDedup: 1, blockedByPolicy: 0, duplicateUpstream: 1 });
     expect(result.summary.byTargetType.iframe).toEqual({
       landscapeUpstream: 1,
       portraitUpstream: 1,
       sharedUpstream: 0,
       satisfiedByDedup: 0,
+      blockedByPolicy: 0,
       duplicateUpstream: 1,
     });
   });
@@ -656,6 +658,20 @@ describe('EffectLedger privacy, bounds and liveness', () => {
     expect(ledger.query('tab-1').entries).toHaveLength(1);
   });
 
+  test('a follower request blocked by the leader-mode policy is counted as blockedByPolicy, never as upstream', async () => {
+    const { ledger, portrait } = setupLedger();
+    await ledger.syncViewport(portrait, true);
+    post(portrait, 'P-blocked');
+    ledger.markBlockedByPolicy(portrait.id, 'P-blocked');
+    ledger.markBlockedByPolicy(portrait.id, 'P-blocked-early');
+    post(portrait, 'P-blocked-early');
+    post(portrait, 'P-sent');
+    await settle();
+    const result = ledger.query('tab-1');
+    expect(result.entries.map((e) => e.blockedByPolicy)).toEqual([true, true, false]);
+    expect(result.summary.totals).toMatchObject({ portraitUpstream: 1, blockedByPolicy: 2, satisfiedByDedup: 0 });
+  });
+
   test('child-session bookkeeping is pruned on detach and on disable', async () => {
     const { ledger, landscape, portrait } = setupLedger();
     await ledger.syncViewport(landscape, true);
@@ -754,10 +770,14 @@ describe('ctl-socket browser_effects', () => {
     for (let i = 0; i < 3; i += 1) post(landscape, `L${i}`);
     recordSecretBearingEffects(landscape);
     await settle();
-    const tabManager = { getActiveTab: () => ({ id: 'tab-1' }), effectLedger: ledger };
+    const tabManager = {
+      getActiveTab: () => ({ id: 'tab-1' }),
+      getTabSessionMode: (tabId: string) => new Map([['tab-1', 'isolated']]).get(tabId) ?? null,
+      effectLedger: ledger,
+    };
     const ctl = new ControlSocketServer(tabManager as never, '/tmp/unused-effects-test.sock');
     const dispatch = (params: Record<string, unknown>) =>
-      (ctl as unknown as { dispatch: (m: string, p: Record<string, unknown>) => Promise<{ tabId: string; entries: unknown[]; reset: boolean }> }).dispatch(
+      (ctl as unknown as { dispatch: (m: string, p: Record<string, unknown>) => Promise<{ tabId: string; entries: unknown[]; reset: boolean; sessionMode: string | null }> }).dispatch(
         'browser_effects',
         params,
       );
@@ -780,6 +800,7 @@ describe('ctl-socket browser_effects', () => {
     const read = await dispatch({ reset: true });
     expect(read.entries).toHaveLength(5);
     expect(read.reset).toBe(true);
+    expect(read.sessionMode).toBe('isolated');
     for (const secret of SECRETS) expect(JSON.stringify(read)).not.toContain(secret);
     expect((await dispatch({})).entries).toHaveLength(0);
   });

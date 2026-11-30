@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { launchElectronSession } from '../test/e2e/lib/electron-harness';
 import type { ControlSocketClientApi } from '../test/e2e/lib/types';
@@ -14,6 +15,17 @@ interface Scenario {
   settleMs: number;
   page: (origins: Origins) => string;
   probePanes?: boolean;
+  suite?: typeof SUITE.p2 | typeof SUITE.iso;
+  session?: 'shared' | 'isolated';
+  clicks?: string[];
+  dedup?: DedupOption;
+  expectedDivergences?: number;
+}
+
+interface DedupOption {
+  mode?: 'symmetric' | 'leader';
+  follower_policy?: 'fail-closed' | 'fail-open';
+  follower_deadline_ms?: number;
 }
 
 interface Origins {
@@ -31,6 +43,7 @@ interface LedgerKey {
   portraitUpstream: number;
   sharedUpstream?: number;
   satisfiedByDedup: number;
+  blockedByPolicy?: number;
   duplicateUpstream: number;
 }
 
@@ -50,6 +63,7 @@ interface LedgerEntry {
 }
 
 interface EffectsReply {
+  sessionMode?: string | null;
   summary: { keys: LedgerKey[]; endpoints?: LedgerEndpoint[]; totals: Record<string, number> };
   entries: LedgerEntry[];
   observedTargetTypes: string[];
@@ -72,6 +86,7 @@ interface ScenarioResult {
     sharedUpstream: number;
     upstream: number;
     satisfiedByDedup: number;
+    blockedByPolicy: number;
     duplicateUpstream: number;
     endpointDuplicates: number;
     byTargetType: Record<string, number>;
@@ -82,11 +97,26 @@ interface ScenarioResult {
     dedupKeyMismatches: number;
   };
   ledgerMatchesServer: boolean;
+  sessionMode: string | null;
+  dedup: DedupOption | null;
+  expectedDivergences: number | null;
+  divergences: Array<{ viewport: string; summary: string; detail?: string }>;
   panesReady: Record<Pane, boolean>;
   interact: unknown;
   paneProbes: Record<Pane, unknown>;
   error?: string;
 }
+
+const SUITE = { p1: 'p1', p2: 'p2', iso: 'iso' } as const;
+const RELOAD_FOLLOWER_PANE = 'reload-follower-pane';
+const RELOAD_AFTER_SETTLE_MS = 1000;
+const DIVERGENCE_PATH_DIGEST_HEX_CHARS = 16;
+const THROTTLED_LOAD_PATH = '/load/p2thr';
+const THROTTLED_FOLLOWER_DELAY_MS = 3500;
+const DELAY_MS_BY_ENDPOINT: ReadonlyMap<string, number> = new Map([['/api/p2slow', 10_000]]);
+const SUITES: ReadonlySet<string> = new Set(Object.values(SUITE));
+const DEDUP_MODES: ReadonlySet<string> = new Set(['symmetric', 'leader']);
+const DIVERGENCE_EVENT_KIND = 'divergence';
 
 function parseArgs(argv: string[]) {
   const get = (flag: string) => {
@@ -95,11 +125,19 @@ function parseArgs(argv: string[]) {
   };
   const out = get('--out');
   if (!out) {
-    throw new Error('usage: bun scripts/replication-baseline.ts --out <dir> [--runs 3] [--only id,id] [--app <app root>]');
+    throw new Error('usage: bun scripts/replication-baseline.ts --out <dir> [--runs 3] [--only id,id] [--suite p1|p2] [--dedup-mode symmetric|leader] [--app <app root>]');
   }
   const only = get('--only');
+  const suite = get('--suite') ?? SUITE.p1;
+  if (!SUITES.has(suite)) throw new Error('--suite must be p1, p2 or iso');
+  const dedupMode = get('--dedup-mode') as DedupOption['mode'];
+  if (dedupMode !== undefined && !DEDUP_MODES.has(dedupMode)) {
+    throw new Error('--dedup-mode must be symmetric or leader');
+  }
   return {
     out,
+    suite,
+    dedupMode,
     runs: Number(get('--runs') ?? 3),
     only: only ? new Set(only.split(',')) : null,
     appRoot: get('--app'),
@@ -199,6 +237,57 @@ const SCENARIOS: Scenario[] = [
       "window.__ws=new WebSocket('" + o.wsA + "/ws/ws');window.__ws.onopen=()=>{window.__ready=true;};") },
 ];
 
+const PORTRAIT = "matchMedia('(orientation: portrait)').matches";
+
+function heartbeatPage(id: string, delayedPaneExpr: string): string {
+  return html('<p>heartbeat</p>',
+    'window.__ready=true;let beat=0;setTimeout(()=>{const t=setInterval(()=>{beat++;window.__fired++;' +
+      postJson('/api/' + id, '{beat}') + ';if(beat>=5)clearInterval(t);},2000);},(' + delayedPaneExpr + ')?5000:0);');
+}
+
+function keypadPage(id: string): string {
+  return html(
+    '<div id=pad>' + ['1', '2', '3', '4'].map((d) => '<button class=k id=k' + d + '>' + d + '</button>').join('') +
+      '<button class=k id=ok>OK</button></div><style>.k{width:30vw;height:18vh;font-size:24px}</style>',
+    "window.__ready=true;let pin='';document.querySelectorAll('.k').forEach((b)=>b.addEventListener('click',()=>{" +
+      "if(b.id==='ok'){window.__fired++;" + postJson('/api/' + id, '{pin}') + ";pin='';}else{pin+=b.textContent;}}));",
+  );
+}
+
+const followerOnlyPage = (id: string) =>
+  clickPage('if(' + PORTRAIT + '){' + postJson('/api/' + id, "{only:'portrait'}") + '}');
+
+SCENARIOS.push(
+  { id: 'iso', row: 'isolated', title: 'isolated-session dual tab: fetch POST on one click (no dedup gate)', expectedHits: 1, gesture: true,
+    settleMs: 3000, suite: 'iso', session: 'isolated', page: () => clickPage(postJson('/api/iso', '{a:1}')) },
+  { id: 'p2bet', row: 'P2a', title: 'leader: bet POST on one click', expectedHits: 1, gesture: true, settleMs: 3000, suite: 'p2',
+    expectedDivergences: 0, page: () => clickPage(postJson('/api/p2bet', '{amount:5}')) },
+  { id: 'p2dbl', row: 'P2a', title: 'leader: bet POST on double click (two clicks)', expectedHits: 2, gesture: true, settleMs: 3000, suite: 'p2',
+    expectedDivergences: 0, clicks: ['#go', '#go'], page: () => clickPage(postJson('/api/p2dbl', '{amount:5}')) },
+  { id: 'p2pin', row: 'P2b', title: 'leader: keypad 1-2-3-4 then OK posts the PIN', expectedHits: 1, gesture: true, settleMs: 3000, suite: 'p2',
+    expectedDivergences: 0, clicks: ['#k1', '#k2', '#k3', '#k4', '#ok'], page: () => keypadPage('p2pin') },
+  { id: 'p2hbl', row: 'P2c', title: 'leader: heartbeat POST every 2 s x5, follower timer 5 s late', expectedHits: 5, gesture: false, settleMs: 19000,
+    suite: 'p2', expectedDivergences: 0, page: () => heartbeatPage('p2hbl', PORTRAIT) },
+  { id: 'p2hbe', row: 'P2c', title: 'leader: heartbeat POST every 2 s x5, follower timer 5 s early', expectedHits: 5, gesture: false, settleMs: 19000,
+    suite: 'p2', expectedDivergences: 0, page: () => heartbeatPage('p2hbe', '!' + PORTRAIT) },
+  { id: 'p2foc', row: 'P2d', title: 'leader: follower-only POST (matchMedia portrait), fail-closed', expectedHits: 0, gesture: true, settleMs: 10000,
+    suite: 'p2', expectedDivergences: 1, dedup: { mode: 'leader', follower_policy: 'fail-closed' }, page: () => followerOnlyPage('p2foc') },
+  { id: 'p2foo', row: 'P2d', title: 'leader: follower-only POST (matchMedia portrait), fail-open', expectedHits: 1, gesture: true, settleMs: 10000,
+    suite: 'p2', expectedDivergences: 1, dedup: { mode: 'leader', follower_policy: 'fail-open' }, page: () => followerOnlyPage('p2foo') },
+  { id: 'p2frl', row: 'P2e', title: 'leader: click, follower-only reload, click again (one upstream per click)', expectedHits: 2, gesture: true,
+    settleMs: 3000, suite: 'p2', expectedDivergences: 0, clicks: ['#go', RELOAD_FOLLOWER_PANE, '#go'],
+    page: () => clickPage(postJson('/api/p2frl', '{amount:5}')) },
+  { id: 'p2slow', row: 'P2f', title: 'leader: bet POST answered after 10 s (beyond the 8 s in-flight timer)', expectedHits: 1, gesture: true,
+    settleMs: 13000, suite: 'p2', expectedDivergences: 0,
+    page: () => clickPage(postJson('/api/p2slow', '{amount:5}') + '.then((r)=>r.json()).then(()=>{window.__answered=(window.__answered||0)+1;})') },
+  { id: 'p2redir', row: 'P2g', title: 'leader: submit POST then location.href redirect in both panes', expectedHits: 1, gesture: true,
+    settleMs: 5000, suite: 'p2', expectedDivergences: 0,
+    page: () => clickPage(postJson('/api/p2redir', '{amount:5}') + ".then(()=>{location.href='/idle';})") },
+  { id: 'p2thr', row: 'P2h', title: 'leader: mirrored navigation, follower document served 3.5 s late, load-time POST', expectedHits: 1, gesture: true,
+    settleMs: 12000, suite: 'p2', expectedDivergences: 0,
+    page: () => clickPage('if(!' + PORTRAIT + "){location.href='" + THROTTLED_LOAD_PATH + "';}") },
+);
+
 const WORKER_R6A = "onmessage=()=>{" + postJson('/api/r6a', '{a:1}') + "};postMessage('up');";
 const SW_R6B = "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',(e)=>e.waitUntil(self.clients.claim()));" +
   "self.addEventListener('message',(e)=>{e.waitUntil(" + postJson('/api/r6b', '{sw:1}') + ');});';
@@ -252,6 +341,22 @@ const SCRIPT_FIXTURES: ReadonlyMap<string, string> = new Map([
   ['/sw-r9.js', SW_R9],
 ]);
 
+const READ_ONLY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function isApiMutation(method: string, path: string): boolean {
+  return !READ_ONLY_METHODS.has(method) && path.startsWith('/api/');
+}
+
+async function respondToMutation(counter: HitCounter, req: Request, url: URL, noStore: Record<string, string>): Promise<Response> {
+  const p = url.pathname;
+  counter.record(req.method + ' ' + p, await req.text());
+  await sleep(DELAY_MS_BY_ENDPOINT.get(p) ?? 0);
+  const redirect = redirectFirstHop(url, noStore);
+  if (redirect) return redirect;
+  if (p === '/api/r2') return new Response(html('<p id=done>submitted</p>'), { headers: { 'content-type': 'text/html', ...noStore } });
+  return Response.json({ ok: true }, { headers: noStore });
+}
+
 function startServers(counter: HitCounter) {
   const pageFor = new Map<string, Scenario>(SCENARIOS.map((s) => [s.id, s]));
   let origins: Origins = { a: '', b: '', wsA: '' };
@@ -260,13 +365,8 @@ function startServers(counter: HitCounter) {
     const p = url.pathname;
     if (p.startsWith('/ws/') && server.upgrade(req, { data: { path: p } })) return undefined;
     const noStore = { 'cache-control': 'no-store' };
-    if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS' && p.startsWith('/api/')) {
-      counter.record(req.method + ' ' + p, await req.text());
-      const redirect = redirectFirstHop(url, noStore);
-      if (redirect) return redirect;
-      if (p === '/api/r2') return new Response(html('<p id=done>submitted</p>'), { headers: { 'content-type': 'text/html', ...noStore } });
-      return Response.json({ ok: true }, { headers: noStore });
-    }
+    if (isApiMutation(req.method, p)) return respondToMutation(counter, req, url, noStore);
+    if (p === THROTTLED_LOAD_PATH) return throttledLoadPage(noStore);
     if (p.startsWith('/s/')) {
       const scenario = pageFor.get(p.slice(3));
       if (scenario) return new Response(scenario.page(origins), { headers: { 'content-type': 'text/html', ...noStore } });
@@ -342,6 +442,7 @@ function summarizeLedger(reply: EffectsReply, id: string): ScenarioResult['ledge
     sharedUpstream,
     upstream: landscapeUpstream + portraitUpstream + sharedUpstream,
     satisfiedByDedup: sum((k) => k.satisfiedByDedup),
+    blockedByPolicy: sum((k) => k.blockedByPolicy ?? 0),
     duplicateUpstream: sum((k) => k.duplicateUpstream),
     endpointDuplicates: endpoints.reduce((acc, e) => acc + e.endpointDuplicates, 0),
     byTargetType: tally((e) => e.pane + ':' + e.targetType + (e.satisfiedByDedup ? ':dedup' : '')),
@@ -354,12 +455,54 @@ function summarizeLedger(reply: EffectsReply, id: string): ScenarioResult['ledge
   };
 }
 
-async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, origins: Origins, s: Scenario): Promise<ScenarioResult> {
+async function clickMirrored(ctl: ControlSocketClientApi, tabId: string, selectors: string[]): Promise<unknown> {
+  const replies: unknown[] = [];
+  for (const selector of selectors) {
+    if (selector === RELOAD_FOLLOWER_PANE) {
+      await sleep(RELOAD_AFTER_SETTLE_MS);
+      await evalPane(ctl, tabId, 'portrait', '(window.__ready=false,location.reload(),true)').catch(() => undefined);
+      replies.push({ followerReloaded: await waitPanesReady(ctl, tabId, 10_000) });
+      continue;
+    }
+    replies.push(await ctl.request('browser_interact', { tab_id: tabId, action: 'click', selector, viewport: 'landscape', mirror: true }));
+  }
+  return replies.length === 1 ? replies[0] : replies;
+}
+
+let throttledLoads = 0;
+
+async function throttledLoadPage(headers: Record<string, string>): Promise<Response> {
+  throttledLoads += 1;
+  const followerCopyOfMirroredNavigation = throttledLoads % 2 === 0;
+  if (followerCopyOfMirroredNavigation) await sleep(THROTTLED_FOLLOWER_DELAY_MS);
+  return new Response(html('<p>load</p>', 'window.__ready=true;' + postJson('/api/p2thr', '{load:1}') + ';'), { headers: { 'content-type': 'text/html', ...headers } });
+}
+
+function divergencePathDigest(pathname: string): string {
+  return 'path#' + crypto.createHash('sha256').update(pathname).digest('hex').slice(0, DIVERGENCE_PATH_DIGEST_HEX_CHARS);
+}
+
+async function scenarioDivergences(ctl: ControlSocketClientApi, tabId: string, id: string): Promise<ScenarioResult['divergences']> {
+  const events = await ctl
+    .request<{ events?: Array<{ kind: string; viewport: string; summary: string; detail?: string }> }>('browser_events', {
+      tab_id: tabId,
+      domain: 'http_dedup',
+      limit: 200,
+    })
+    .catch(() => ({ events: [] }));
+  return (events.events ?? [])
+    .filter((e) => e.kind === DIVERGENCE_EVENT_KIND && e.summary.includes(divergencePathDigest('/api/' + id)))
+    .map((e) => ({ viewport: e.viewport, summary: e.summary, detail: e.detail }));
+}
+
+async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, origins: Origins, s: Scenario, dedupMode: DedupOption['mode']): Promise<ScenarioResult> {
   counter.reset();
+  const dedup: DedupOption | null = s.dedup ?? (dedupMode ? { mode: dedupMode } : null);
   const opened = await ctl.request<{ tab: { id: string } | null }>('browser_open', {
     url: origins.a + '/s/' + s.id,
     mode: 'dual',
-    session: 'shared',
+    session: s.session ?? 'shared',
+    ...(dedup ? { dedup } : {}),
   });
   const tabId = opened.tab?.id;
   if (!tabId) throw new Error('browser_open returned no tab for ' + s.id);
@@ -370,15 +513,10 @@ async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, ori
     if (s.gesture) {
       await ctl.request('browser_effects', { tab_id: tabId, reset: true, limit: 1 }).catch(() => undefined);
       counter.reset();
-      interact = await ctl.request('browser_interact', {
-        tab_id: tabId,
-        action: 'click',
-        selector: s.id === 'r1' || s.id === 'r1b' ? '#f' : '#go',
-        viewport: 'landscape',
-        mirror: true,
-      });
+      interact = await clickMirrored(ctl, tabId, s.clicks ?? [s.id === 'r1' || s.id === 'r1b' ? '#f' : '#go']);
     }
     await sleep(s.settleMs);
+    const divergences = await scenarioDivergences(ctl, tabId, s.id);
     const reply = await ctl
       .request<EffectsReply>('browser_effects', { tab_id: tabId, limit: 500 })
       .catch((): EffectsReply => ({ summary: { keys: [] }, entries: [] }) as unknown as EffectsReply);
@@ -388,7 +526,7 @@ async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, ori
     if (s.id !== 'r2') {
       for (const pane of ['portrait', 'landscape'] as const) {
         paneProbes[pane] = await evalPane(ctl, tabId, pane,
-          '{fired:window.__fired,down:window.__down,guardBc:!!window.__guardBc,guardLs:!!window.__guardLs,flushed:window.__flushed||0}').catch((e) => String(e));
+          '{fired:window.__fired,answered:window.__answered||0,down:window.__down,guardBc:!!window.__guardBc,guardLs:!!window.__guardLs,flushed:window.__flushed||0}').catch((e) => String(e));
       }
     }
     return {
@@ -401,6 +539,10 @@ async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, ori
       distinctBodies: server.distinctBodies,
       ledger,
       ledgerMatchesServer: ledger.upstream === server.total,
+      sessionMode: reply.sessionMode ?? null,
+      dedup,
+      expectedDivergences: s.expectedDivergences ?? null,
+      divergences,
       panesReady,
       interact,
       paneProbes,
@@ -419,6 +561,24 @@ function range(values: number[]): string {
   const lo = Math.min(...values);
   const hi = Math.max(...values);
   return lo === hi ? String(lo) : lo + '-' + hi;
+}
+
+function p2Table(runs: ScenarioResult[][]): string {
+  const ids = runs[0]?.map((r) => r.id) ?? [];
+  const lines = [
+    '| Scenario | Row | Dedup | Expected upstream | Server hits per run | Ledger L/P upstream per run | Follower satisfied by leader per run | Blocked by policy per run | Divergence events per run (expected) | Server == expected (runs) |',
+    '|---|---|---|---|---|---|---|---|---|---|',
+  ];
+  for (const id of ids) {
+    const per = runs.map((run) => run.find((r) => r.id === id)).filter((r): r is ScenarioResult => r !== undefined);
+    const first = per[0]!;
+    const list = (f: (r: ScenarioResult) => string | number) => per.map(f).join(', ');
+    lines.push('| ' + id + ' ' + first.title + ' | ' + first.row + ' | ' + JSON.stringify(first.dedup) + ' | ' + first.expectedHits + ' | ' +
+      list((r) => r.serverHits) + ' | ' + list((r) => r.ledger.landscapeUpstream + '/' + r.ledger.portraitUpstream) + ' | ' +
+      list((r) => r.ledger.satisfiedByDedup) + ' | ' + list((r) => r.ledger.blockedByPolicy) + ' | ' + list((r) => r.divergences.length) + ' (' + (first.expectedDivergences ?? '-') + ') | ' +
+      per.filter((r) => r.serverHits === r.expectedHits).length + '/' + per.length + ' |');
+  }
+  return lines.join('\n') + '\n';
 }
 
 function markdownTable(runs: ScenarioResult[][]): string {
@@ -452,7 +612,7 @@ const args = parseArgs(process.argv.slice(2));
 fs.mkdirSync(args.out, { recursive: true });
 const counter = new HitCounter();
 const servers = startServers(counter);
-const scenarios = SCENARIOS.filter((s) => !args.only || args.only.has(s.id));
+const scenarios = SCENARIOS.filter((s) => (args.only ? args.only.has(s.id) : (s.suite ?? SUITE.p1) === args.suite));
 const allRuns: ScenarioResult[][] = [];
 try {
   for (let run = 1; run <= args.runs; run += 1) {
@@ -465,15 +625,15 @@ try {
     const results: ScenarioResult[] = [];
     try {
       for (const s of scenarios) {
-        const result = await runScenario(session.ctl, counter, servers.origins, s).catch((err: unknown) => ({
+        const result = await runScenario(session.ctl, counter, servers.origins, s, args.dedupMode).catch((err: unknown) => ({
           id: s.id, row: s.row, title: s.title, expectedHits: s.expectedHits, serverHits: -1, serverHitsByPath: {}, distinctBodies: 0,
-          ledger: { landscapeUpstream: -1, portraitUpstream: -1, sharedUpstream: -1, upstream: -1, satisfiedByDedup: -1, duplicateUpstream: -1, endpointDuplicates: -1, byTargetType: {},
+          ledger: { landscapeUpstream: -1, portraitUpstream: -1, sharedUpstream: -1, upstream: -1, satisfiedByDedup: -1, blockedByPolicy: -1, duplicateUpstream: -1, endpointDuplicates: -1, byTargetType: {},
             resourceTypes: {}, ledgeredViewports: 0, observedTargetTypes: [], commandFailures: {}, dedupKeyMismatches: 0 },
-          ledgerMatchesServer: false, panesReady: { portrait: false, landscape: false }, interact: null,
+          ledgerMatchesServer: false, sessionMode: null, dedup: null, expectedDivergences: null, divergences: [], panesReady: { portrait: false, landscape: false }, interact: null,
           paneProbes: { portrait: null, landscape: null }, error: err instanceof Error ? err.message : String(err),
         }));
         results.push(result);
-        console.log(JSON.stringify({ run, id: result.id, serverHits: result.serverHits, ledger: result.ledger.upstream,
+        console.log(JSON.stringify({ run, id: result.id, serverHits: result.serverHits, ledger: result.ledger.upstream, divergences: result.divergences.length,
           dup: result.ledger.duplicateUpstream, epDup: result.ledger.endpointDuplicates, sat: result.ledger.satisfiedByDedup, error: result.error }));
       }
     } finally {
@@ -482,7 +642,7 @@ try {
     fs.writeFileSync(path.join(args.out, 'run-' + run + '.json'), JSON.stringify({ run, at: new Date().toISOString(), results }, null, 2));
     allRuns.push(results);
   }
-  const table = markdownTable(allRuns);
+  const table = args.suite === SUITE.p2 ? p2Table(allRuns) : markdownTable(allRuns);
   fs.writeFileSync(path.join(args.out, 'summary.md'), table);
   fs.writeFileSync(path.join(args.out, 'summary.json'), JSON.stringify({ runs: allRuns.length, table }, null, 2));
   console.log(table);

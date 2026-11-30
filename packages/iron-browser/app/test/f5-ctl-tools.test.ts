@@ -588,16 +588,91 @@ describe('F5 Telemetry Network Idle & ControlSocketServer 6 New Tools', () => {
     }
   });
 
-  test('F12 browser_close_tab bulk/session cleanup, browser_open background, hidden single-mode metrics override, and browser_metrics tab_id', async () => {
+  async function openCtlRig(socketPath: string) {
     const env = await loadF5VmEnv();
     const win = new env.FakeBrowserWindow();
     const mgr = new env.tabMod.TabManager(win as never, '/app/mirror-preload.js', () => false);
-    const ctl = new env.ctlMod.ControlSocketServer(mgr, '/tmp/unused-f12-test.sock');
+    const ctl = new env.ctlMod.ControlSocketServer(mgr, socketPath);
     const rpc = (method: string, params: Record<string, unknown> = {}) =>
-      (ctl as unknown as { dispatch: (m: string, p: Record<string, unknown>) => Promise<any> }).dispatch(
-        method,
-        params,
+      (ctl as unknown as { dispatch: (m: string, p: Record<string, unknown>) => Promise<any> }).dispatch(method, params);
+    return { env, win, mgr, ctl, rpc };
+  }
+
+  test('the effect ledger observes every dual tab whatever its session mode, and never a single tab', async () => {
+    const { mgr, ctl, rpc } = await openCtlRig('/tmp/unused-ledger-iso-test.sock');
+    const ledgered = (tabId: string, role: 'landscape' | 'portrait') =>
+      mgr.effectLedger.isViewportLedgered(mgr.getViewportWebContents(tabId, role).id);
+    try {
+      const isolated = await rpc('browser_open', { url: 'http://127.0.0.1:4100/iso', mode: 'dual', session: 'isolated' });
+      const shared = await rpc('browser_open', { url: 'http://127.0.0.1:4100/shared', mode: 'dual', session: 'shared' });
+      const single = await rpc('browser_open', { url: 'http://127.0.0.1:4100/single', mode: 'single', session: 'shared' });
+      await new Promise((r) => setTimeout(r, 30));
+      expect([ledgered(isolated.tab.id, 'landscape'), ledgered(isolated.tab.id, 'portrait')]).toEqual([true, true]);
+      expect([ledgered(shared.tab.id, 'landscape'), ledgered(shared.tab.id, 'portrait')]).toEqual([true, true]);
+      expect(ledgered(single.tab.id, 'landscape')).toBe(false);
+      expect((await rpc('browser_effects', { tab_id: isolated.tab.id })).sessionMode).toBe('isolated');
+      expect((await rpc('browser_effects', { tab_id: shared.tab.id })).sessionMode).toBe('shared');
+    } finally {
+      ctl.close();
+      mgr.dispose();
+    }
+  });
+
+  test('P2 browser_open dedup option selects leader replication per tab and defaults to symmetric', async () => {
+    const { mgr, ctl, rpc } = await openCtlRig('/tmp/unused-p2-test.sock');
+    const dedupContext = (tabId: string, role: 'landscape' | 'portrait') =>
+      (mgr as unknown as { resolveDedupContext: (wcId: number) => any }).resolveDedupContext(
+        mgr.getViewportWebContents(tabId, role).id,
       );
+
+    try {
+      const plain = await rpc('browser_open', { url: 'http://127.0.0.1:4100/plain', mode: 'dual', session: 'shared' });
+      expect(plain.tab.dedupReplication).toEqual({ mode: 'symmetric', followerPolicy: 'fail-closed', followerDeadlineMs: 8000 });
+      expect(dedupContext(plain.tab.id, 'portrait').leaderReplication).toBeUndefined();
+
+      const leader = await rpc('browser_open', {
+        url: 'http://127.0.0.1:4100/leader',
+        mode: 'dual',
+        session: 'shared',
+        dedup: { mode: 'leader' },
+      });
+      expect(leader.tab.dedupReplication).toEqual({ mode: 'leader', followerPolicy: 'fail-closed', followerDeadlineMs: 8000 });
+      expect(dedupContext(leader.tab.id, 'landscape').leaderReplication).toEqual({
+        role: 'leader',
+        followerPolicy: 'fail-closed',
+        followerDeadlineMs: 8000,
+      });
+      expect(dedupContext(leader.tab.id, 'portrait').leaderReplication.role).toBe('follower');
+
+      const open = await rpc('browser_open', {
+        url: 'http://127.0.0.1:4100/open',
+        dedup: { mode: 'leader', follower_policy: 'fail-open', follower_deadline_ms: 3000 },
+      });
+      expect(open.tab.dedupReplication).toEqual({ mode: 'leader', followerPolicy: 'fail-open', followerDeadlineMs: 3000 });
+
+      await expect(rpc('browser_open', { url: 'http://127.0.0.1:4100/x', dedup: { mode: 'leader', extra: 1 } })).rejects.toThrow(
+        "unknown property 'extra' for browser_open.dedup",
+      );
+      await expect(rpc('browser_open', { url: 'http://127.0.0.1:4100/x', dedup: { mode: 'first' } })).rejects.toThrow(
+        "dedup.mode must be 'symmetric' or 'leader'",
+      );
+      await expect(
+        rpc('browser_open', { url: 'http://127.0.0.1:4100/x', dedup: { follower_policy: 'drop' } }),
+      ).rejects.toThrow("dedup.follower_policy must be 'fail-closed' or 'fail-open'");
+      await expect(
+        rpc('browser_open', { url: 'http://127.0.0.1:4100/x', dedup: { follower_deadline_ms: 50 } }),
+      ).rejects.toThrow('dedup.follower_deadline_ms must be an integer between 100 and 30000');
+      await expect(rpc('browser_open', { url: 'http://127.0.0.1:4100/x', dedup: 'leader' })).rejects.toThrow(
+        'dedup must be an object',
+      );
+    } finally {
+      ctl.close();
+      mgr.dispose();
+    }
+  });
+
+  test('F12 browser_close_tab bulk/session cleanup, browser_open background, hidden single-mode metrics override, and browser_metrics tab_id', async () => {
+    const { env, win, mgr, ctl, rpc } = await openCtlRig('/tmp/unused-f12-test.sock');
 
     try {
       // Owner shared active tab

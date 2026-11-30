@@ -10,6 +10,7 @@ import {
   isJsonContentType,
   isStreamContentType,
   MAX_BODY_BYTES,
+  MUTATION_METHODS,
   MAX_REPLAY_BODY_BYTES,
   normalizeRequestForDedup,
   parseAuthoritativeHttpOrigin,
@@ -24,6 +25,13 @@ import {
   type DebuggerParticipantHooks,
   type DebuggerTarget,
 } from './debugger-coordinator';
+import {
+  LeaderFollowerMatcher,
+  type SlotClock,
+  type SlotTimer,
+  type UnclaimedFlight,
+  type UnmatchedReason,
+} from './leader-follower-matcher';
 
 export const MUTATION_TTL_MS = 2500;
 export const INFLIGHT_WAIT_TIMEOUT_MS = 8000;
@@ -31,6 +39,11 @@ export const BODY_FETCH_TIMEOUT_MS = 2500;
 export const MAX_TOTAL_SLOTS = 64;
 export const MAX_QUEUED_PER_KEY = 4;
 export const MAX_TOTAL_BUFFERED_BYTES = 16 * 1024 * 1024;
+export const LEADER_FLIGHT_MAX_LIFETIME_MS = 300_000;
+export const MAX_FOLLOWER_WAITERS_PER_TAB = MAX_TOTAL_SLOTS;
+export const MAX_TRACKED_LEADER_KEYS = 256;
+const BLOCKED_BY_CLIENT = 'BlockedByClient';
+const LEADER_OUTCOME_UNKNOWN = 'Failed';
 
 const fatalUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
@@ -90,21 +103,45 @@ export interface DebuggerClient {
   ): Promise<T>;
 }
 
+export const FOLLOWER_POLICY = { failClosed: 'fail-closed', failOpen: 'fail-open' } as const;
+export type FollowerDeadlinePolicy = (typeof FOLLOWER_POLICY)[keyof typeof FOLLOWER_POLICY];
+export const REPLICATION_ROLE = { leader: 'leader', follower: 'follower' } as const;
+export type ReplicationRole = (typeof REPLICATION_ROLE)[keyof typeof REPLICATION_ROLE];
+
+export interface LeaderReplication {
+  role: ReplicationRole;
+  followerPolicy: FollowerDeadlinePolicy;
+  followerDeadlineMs: number;
+}
+
+export type DivergenceReason =
+  | UnmatchedReason
+  | 'leader-outcome-not-mirrorable'
+  | 'leader-flight-unclaimed'
+  | 'follower-uninstrumented'
+  | 'replication-disabled'
+  | 'replay-failed';
+
+export interface DivergenceReport {
+  tabId: string;
+  wcId: number;
+  reason: DivergenceReason;
+  policy: FollowerDeadlinePolicy;
+  ordinal: number;
+  method: string;
+  url: string;
+}
+
 export interface DedupViewportContext<T extends DebuggerTarget = WebContents> {
   tabId: string;
   active: boolean;
   pairedWc: T | null;
   getOrigin: (wc: T) => string | null;
   getMainFrameId?: (wc: T) => string | null;
+  leaderReplication?: LeaderReplication;
 }
 
-export type SlotTimer = unknown;
-
-export interface SlotClock {
-  now(): number;
-  schedule(fn: () => void, ms: number): SlotTimer;
-  cancel(timer: SlotTimer): void;
-}
+export type { SlotClock, SlotTimer };
 
 const SYSTEM_SLOT_CLOCK: SlotClock = {
   now: () => Date.now(),
@@ -117,6 +154,8 @@ export interface RequestDedupOptions<T extends DebuggerTarget = WebContents> {
   onDedupIncrement?: (wcId: number, countDelta: number) => void;
   onReplayFulfilled?: (wcId: number, networkRequestId: string, dedupIdentityKey: string) => void;
   onViewportActivation?: (wc: T, enabled: boolean) => void;
+  onDivergence?: (report: DivergenceReport) => void;
+  onFollowerBlocked?: (wcId: number, networkId: string) => void;
   clock?: SlotClock;
   ttlMs?: number;
   inflightWaitTimeoutMs?: number;
@@ -129,6 +168,7 @@ interface BufferedResponse {
   responseHeaders: Array<{ name: string; value: string }>;
   bodyBase64: string;
   isJson: boolean;
+  networkErrorReason?: string;
 }
 
 interface DedupSlot {
@@ -148,6 +188,30 @@ interface DedupSlot {
   bufferedBytes: number;
   cleanupTimer: SlotTimer | null;
   networkKey: string;
+  retainMs: number;
+  mirrorsErrorStatus: boolean;
+}
+
+interface SlotLifetime {
+  inflightMs: number;
+  retainMs: number;
+}
+
+interface LeaderFlight {
+  slot: DedupSlot;
+  method: string;
+  url: string;
+}
+
+interface FollowerRequest {
+  requestId: string;
+  networkId: string;
+  tabId: string;
+  cacheKey: string;
+  method: string;
+  url: string;
+  normalizedKey: string;
+  volatileValues: Record<string, string>;
 }
 
 const FAIL_RESPONSE: BufferedResponse = {
@@ -157,6 +221,9 @@ const FAIL_RESPONSE: BufferedResponse = {
   bodyBase64: '',
   isJson: false,
 };
+
+const networkFailure = (networkErrorReason: string): BufferedResponse => ({ ...FAIL_RESPONSE, networkErrorReason });
+const isMirrorableErrorStatus = (status: number): boolean => status >= 400 && status <= 599;
 
 const FETCH_PATTERNS = [
   { urlPattern: 'http://*', resourceType: 'XHR', requestStage: 'Request' },
@@ -299,7 +366,13 @@ function decompressResponseBody(
   return null;
 }
 
+const LEADER_FLIGHT_LIFETIME: SlotLifetime = {
+  inflightMs: LEADER_FLIGHT_MAX_LIFETIME_MS,
+  retainMs: LEADER_FLIGHT_MAX_LIFETIME_MS,
+};
+
 const toleratePageDomainMissingOnMinimalTargets = (): undefined => undefined;
+const requestAlreadyClosedByRenderer = (): false => false;
 const laterResolveMainFrameFromContextOrFrameNavigated = (): undefined => undefined;
 const tolerateTransientNetworkEnableSinceTelemetryAlsoEnablesIt = (): undefined => undefined;
 
@@ -329,6 +402,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   private readonly allSlots = new Set<DedupSlot>();
   private readonly inFlightByNetworkKey = new Map<string, DedupSlot>();
   private readonly dedupCountByTab = new Map<string, number>();
+  private readonly leaderMatchers = new Map<string, LeaderFollowerMatcher<LeaderFlight>>();
   private totalBufferedBytes = 0;
 
   private readonly ttlMs: number;
@@ -362,7 +436,16 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     return this.enabledWcIds.has(wcId);
   }
 
+  notePairedNavigation(sourceWc: T, sourceAlreadyCommitted: boolean): void {
+    const ctx = sourceWc.isDestroyed() ? null : this.options.resolveViewportContext(sourceWc.id);
+    if (!ctx?.leaderReplication) return;
+    this.matcherFor(ctx.tabId, ctx.leaderReplication).pairedNavigationStarted(
+      sourceAlreadyCommitted ? ctx.leaderReplication.role : null,
+    );
+  }
+
   clearTabSlots(tabId: string): void {
+    this.restartLeaderTab(tabId);
     const toFail: DedupSlot[] = [];
     for (const slot of this.allSlots) {
       if (slot.tabId === tabId) {
@@ -408,7 +491,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       try {
         unsub();
       } catch {
-        // Ignore cleanup errors.
+        continue;
       }
     }
     this.participantUnsubs.clear();
@@ -417,6 +500,9 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     this.fetchEnabledWcIds.clear();
     this.mainFrameIdByWcId.clear();
     this.enableLocks.clear();
+    for (const tabId of Array.from(this.leaderMatchers.keys())) {
+      this.restartLeaderTab(tabId);
+    }
 
     const toFail = [
       ...Array.from(this.allSlots),
@@ -601,11 +687,58 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
   }
 
   private handleFrameNavigated(wcId: number, params: Record<string, unknown>): void {
-    const frame = params.frame as { id?: unknown; parentId?: unknown } | undefined;
+    const frame = params.frame as { id?: unknown; parentId?: unknown; url?: unknown } | undefined;
     if (!frame || typeof frame !== 'object') return;
     if (typeof frame.id === 'string' && frame.id.length > 0 && !frame.parentId) {
       this.mainFrameIdByWcId.set(wcId, frame.id);
+      this.notePaneDocumentCommitted(wcId, typeof frame.url === 'string' ? frame.url : '');
     }
+  }
+
+  private matcherFor(tabId: string, replication: LeaderReplication): LeaderFollowerMatcher<LeaderFlight> {
+    let matcher = this.leaderMatchers.get(tabId);
+    if (!matcher) {
+      matcher = new LeaderFollowerMatcher<LeaderFlight>({
+        clock: this.clock,
+        unclaimedFlightTtlMs: replication.followerDeadlineMs,
+        maxPendingPerSide: MAX_FOLLOWER_WAITERS_PER_TAB,
+        maxTrackedKeys: MAX_TRACKED_LEADER_KEYS,
+        onUnclaimedFlight: (unclaimed) => this.dropUnclaimedLeaderFlight(tabId, replication, unclaimed),
+      });
+      this.leaderMatchers.set(tabId, matcher);
+    }
+    return matcher;
+  }
+
+  private dropUnclaimedLeaderFlight(
+    tabId: string,
+    replication: LeaderReplication,
+    unclaimed: UnclaimedFlight<LeaderFlight>,
+  ): void {
+    const { slot, method, url } = unclaimed.flight;
+    this.removeSlot(slot);
+    this.notifyDivergenceIsolated({
+      tabId,
+      wcId: slot.originWcId,
+      reason: 'leader-flight-unclaimed',
+      policy: replication.followerPolicy,
+      ordinal: unclaimed.ordinal,
+      method,
+      url,
+    });
+  }
+
+  private restartLeaderTab(tabId: string): void {
+    const matcher = this.leaderMatchers.get(tabId);
+    if (!matcher) return;
+    this.leaderMatchers.delete(tabId);
+    matcher.restart();
+  }
+
+  private notePaneDocumentCommitted(wcId: number, url: string): void {
+    const ctx = this.options.resolveViewportContext(wcId);
+    if (!ctx?.leaderReplication) return;
+    this.matcherFor(ctx.tabId, ctx.leaderReplication).paneNavigated(ctx.leaderReplication.role, url);
   }
 
   private handleLoadingFailed(wcId: number, params: Record<string, unknown>): void {
@@ -710,15 +843,15 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
 
     slot.bufferedBytes = bufferedBytes;
     this.totalBufferedBytes += bufferedBytes;
-    slot.expiresAt = this.clock.now() + this.ttlMs;
+    slot.expiresAt = this.clock.now() + slot.retainMs;
     slot.resolve(response);
 
-    if (this.ttlMs <= 0) {
+    if (slot.retainMs <= 0) {
       this.removeSlot(slot);
     } else {
       slot.cleanupTimer = this.clock.schedule(() => {
         this.removeSlot(slot);
-      }, this.ttlMs);
+      }, slot.retainMs);
     }
   }
 
@@ -798,14 +931,17 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     requestId: string,
     params: Record<string, unknown>,
   ): Promise<void> {
-    if (!this.enabledWcIds.has(wc.id) || wc.isDestroyed() || !this.coordinator.isAttached(wc)) {
-      await this.safeContinueRequest(wc, requestId);
-      return;
-    }
-
-    const ctx = this.options.resolveViewportContext(wc.id);
-    if (!ctx || !ctx.active || !ctx.pairedWc || ctx.pairedWc.isDestroyed()) {
-      await this.safeContinueRequest(wc, requestId);
+    const ctx = wc.isDestroyed() ? null : this.options.resolveViewportContext(wc.id);
+    if (
+      !this.enabledWcIds.has(wc.id) ||
+      wc.isDestroyed() ||
+      !this.coordinator.isAttached(wc) ||
+      !ctx ||
+      !ctx.active ||
+      !ctx.pairedWc ||
+      ctx.pairedWc.isDestroyed()
+    ) {
+      await this.passThroughOutsideMatcher(wc, requestId, params, ctx);
       return;
     }
 
@@ -815,14 +951,14 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       typeof params.frameId !== 'string' ||
       params.frameId !== mainFrameId
     ) {
-      await this.safeContinueRequest(wc, requestId);
+      await this.passThroughOutsideMatcher(wc, requestId, params, ctx);
       return;
     }
 
     const originA = parseAuthoritativeHttpOrigin(ctx.getOrigin(wc));
     const originB = parseAuthoritativeHttpOrigin(ctx.getOrigin(ctx.pairedWc));
     if (originA === null || originA !== originB) {
-      await this.safeContinueRequest(wc, requestId);
+      await this.passThroughOutsideMatcher(wc, requestId, params, ctx);
       return;
     }
 
@@ -836,7 +972,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
     const reqHeaders = extractRequestHeaders(req.headers);
 
     if (hasPostData && hasNonTextPostDataEntries(req.postDataEntries)) {
-      await this.safeContinueRequest(wc, requestId);
+      await this.passThroughOutsideMatcher(wc, requestId, params, ctx);
       return;
     }
 
@@ -849,7 +985,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       requestHeaders: reqHeaders,
     });
     if (!normalized.eligible) {
-      await this.safeContinueRequest(wc, requestId);
+      await this.passThroughOutsideMatcher(wc, requestId, params, ctx);
       return;
     }
 
@@ -864,6 +1000,27 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       headerDigest,
       normalizedKey: normalized.key,
     });
+
+    if (ctx.leaderReplication?.role === REPLICATION_ROLE.leader) {
+      const slot = this.openInFlightSlot(wc.id, ctx.tabId, cacheKey, originA, normalized.volatileValues, normalized.isMutation, networkId, LEADER_FLIGHT_LIFETIME);
+      slot.mirrorsErrorStatus = true;
+      this.matcherFor(ctx.tabId, ctx.leaderReplication).recordLeader(cacheKey, { slot, method, url });
+      await this.safeContinueRequest(wc, requestId);
+      return;
+    }
+    if (ctx.leaderReplication?.role === REPLICATION_ROLE.follower) {
+      await this.replayLeaderFlightToFollower(wc, ctx.leaderReplication, {
+        requestId,
+        networkId,
+        tabId: ctx.tabId,
+        cacheKey,
+        method,
+        url,
+        normalizedKey: normalized.key,
+        volatileValues: normalized.volatileValues,
+      });
+      return;
+    }
 
     const now = this.clock.now();
     const queue = this.pruneExpiredInQueue(cacheKey, now);
@@ -900,35 +1057,16 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
             if (waitTimer) clearTimeout(waitTimer);
           });
 
-      if (buffered && buffered.ok && this.isReplayStillValidAfterWait(wc, ctx.tabId, matched)) {
-        const bodyBase64 = remapReplayBodyOrKeepPrimaryBytes(
-          buffered,
-          matched.volatileValues,
-          normalized.volatileValues,
-        );
-
-        const fulfillParams: Record<string, unknown> = {
-          requestId,
-          responseCode: buffered.responseCode,
-          responseHeaders: sanitizeReplayHeaders(buffered.responseHeaders),
-        };
-        if (bodyBase64.length > 0) {
-          fulfillParams.body = bodyBase64;
-        }
-
-        const fulfilled = await this.sendFetchCommand(wc, 'Fetch.fulfillRequest', fulfillParams).then(
-          () => true,
-          () => false,
-        );
-        if (fulfilled) {
-          const nextCount = (this.dedupCountByTab.get(ctx.tabId) ?? 0) + 1;
-          this.dedupCountByTab.set(ctx.tabId, nextCount);
-          this.notifyReplayObserversIsolated(wc.id, networkId, normalized.key);
-          return;
-        }
+      const replayed = await this.fulfillFromBufferedFlight(wc, matched, buffered, {
+        requestId,
+        networkId,
+        tabId: ctx.tabId,
+        normalizedKey: normalized.key,
+        volatileValues: normalized.volatileValues,
+      });
+      if (!replayed) {
+        await this.safeContinueRequest(wc, requestId);
       }
-
-      await this.safeContinueRequest(wc, requestId);
       return;
     }
 
@@ -938,6 +1076,31 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       return;
     }
 
+    const slot = this.openInFlightSlot(wc.id, ctx.tabId, cacheKey, originA, normalized.volatileValues, normalized.isMutation, networkId, {
+      inflightMs: this.inflightWaitTimeoutMs,
+      retainMs: this.ttlMs,
+    });
+
+    let targetQueue = this.slotsByKey.get(cacheKey);
+    if (!targetQueue) {
+      targetQueue = [];
+      this.slotsByKey.set(cacheKey, targetQueue);
+    }
+    targetQueue.push(slot);
+
+    await this.safeContinueRequest(wc, requestId);
+  }
+
+  private openInFlightSlot(
+    originWcId: number,
+    tabId: string,
+    cacheKey: string,
+    initiatorOrigin: string,
+    volatileValues: Record<string, string>,
+    isMutation: boolean,
+    networkId: string,
+    lifetime: SlotLifetime,
+  ): DedupSlot {
     while (this.allSlots.size >= MAX_TOTAL_SLOTS) {
       if (!this.evictOldestSlot()) {
         break;
@@ -949,16 +1112,17 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       resolveFn = resolve;
     });
 
-    const networkKey = `${wc.id}:${networkId}`;
+    const now = this.clock.now();
+    const networkKey = `${originWcId}:${networkId}`;
     const slot: DedupSlot = {
       cacheKey,
-      tabId: ctx.tabId,
-      originWcId: wc.id,
-      initiatorOrigin: originA,
-      volatileValues: normalized.volatileValues,
-      isMutation: normalized.isMutation,
+      tabId,
+      originWcId,
+      initiatorOrigin,
+      volatileValues,
+      isMutation,
       createdAt: now,
-      expiresAt: now + this.inflightWaitTimeoutMs,
+      expiresAt: now + lifetime.inflightMs,
       promise,
       resolve: resolveFn,
       resolved: false,
@@ -967,23 +1131,190 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
       bufferedBytes: 0,
       cleanupTimer: null,
       networkKey,
+      retainMs: lifetime.retainMs,
+      mirrorsErrorStatus: false,
     };
 
     slot.cleanupTimer = this.clock.schedule(() => {
       this.finalizeSlot(slot, FAIL_RESPONSE, 0);
       this.removeSlot(slot);
-    }, this.inflightWaitTimeoutMs);
+    }, lifetime.inflightMs);
 
-    let targetQueue = this.slotsByKey.get(cacheKey);
-    if (!targetQueue) {
-      targetQueue = [];
-      this.slotsByKey.set(cacheKey, targetQueue);
-    }
-    targetQueue.push(slot);
     this.allSlots.add(slot);
     this.inFlightByNetworkKey.set(networkKey, slot);
+    return slot;
+  }
 
-    await this.safeContinueRequest(wc, requestId);
+  private async replayLeaderFlightToFollower(
+    wc: T,
+    replication: LeaderReplication,
+    request: FollowerRequest,
+  ): Promise<void> {
+    const claim = await this.matcherFor(request.tabId, replication).claimForFollower(
+      request.cacheKey,
+      replication.followerDeadlineMs,
+    );
+    if (!claim.matched) {
+      await this.settleUnmatchedFollower(wc, request, replication, claim.ordinal, claim.reason);
+      return;
+    }
+    const { slot } = claim.flight;
+    slot.consumed = true;
+    if (slot.resolved) {
+      this.removeSlot(slot);
+    }
+    const outcome = await slot.promise;
+    await this.mirrorLeaderOutcome(wc, replication, request, claim.ordinal, slot, outcome);
+  }
+
+  private async mirrorLeaderOutcome(
+    wc: T,
+    replication: LeaderReplication,
+    request: FollowerRequest,
+    ordinal: number,
+    slot: DedupSlot,
+    outcome: BufferedResponse,
+  ): Promise<void> {
+    if (outcome.ok && (await this.fulfillFromBufferedFlight(wc, slot, outcome, request))) {
+      return;
+    }
+    if (!outcome.ok && outcome.networkErrorReason !== undefined) {
+      await this.failFollowerRequest(wc, request.requestId, request.networkId, outcome.networkErrorReason);
+      return;
+    }
+    this.reportFollowerDivergence(wc, request, replication, ordinal, outcome.ok ? 'replay-failed' : 'leader-outcome-not-mirrorable');
+    await this.failFollowerRequest(wc, request.requestId, request.networkId, LEADER_OUTCOME_UNKNOWN);
+  }
+
+  private async fulfillFromBufferedFlight(
+    wc: T,
+    flight: DedupSlot,
+    buffered: BufferedResponse | null,
+    request: Pick<FollowerRequest, 'requestId' | 'networkId' | 'tabId' | 'normalizedKey' | 'volatileValues'>,
+  ): Promise<boolean> {
+    if (!buffered || !buffered.ok || !this.isReplayStillValidAfterWait(wc, request.tabId, flight)) {
+      return false;
+    }
+    const bodyBase64 = remapReplayBodyOrKeepPrimaryBytes(buffered, flight.volatileValues, request.volatileValues);
+    const fulfillParams: Record<string, unknown> = {
+      requestId: request.requestId,
+      responseCode: buffered.responseCode,
+      responseHeaders: sanitizeReplayHeaders(buffered.responseHeaders),
+    };
+    if (bodyBase64.length > 0) {
+      fulfillParams.body = bodyBase64;
+    }
+    const fulfilled = await this.sendFetchCommand(wc, 'Fetch.fulfillRequest', fulfillParams).then(
+      () => true,
+      () => false,
+    );
+    if (!fulfilled) return false;
+    this.dedupCountByTab.set(request.tabId, (this.dedupCountByTab.get(request.tabId) ?? 0) + 1);
+    this.notifyReplayObserversIsolated(wc.id, request.networkId, request.normalizedKey);
+    return true;
+  }
+
+  private async settleUnmatchedFollower(
+    wc: T,
+    request: FollowerRequest,
+    requestedAs: LeaderReplication,
+    ordinal: number,
+    reason: UnmatchedReason,
+  ): Promise<void> {
+    const ctx = this.options.resolveViewportContext(wc.id);
+    const replication =
+      ctx && ctx.active && ctx.tabId === request.tabId && this.enabledWcIds.has(wc.id)
+        ? ctx.leaderReplication
+        : undefined;
+    if (replication?.role !== REPLICATION_ROLE.follower) {
+      this.reportFollowerDivergence(wc, request, requestedAs, ordinal, 'replication-disabled');
+      await this.safeContinueRequest(wc, request.requestId);
+      return;
+    }
+    this.reportFollowerDivergence(wc, request, replication, ordinal, reason);
+    if (replication.followerPolicy === FOLLOWER_POLICY.failOpen) {
+      await this.safeContinueRequest(wc, request.requestId);
+      return;
+    }
+    await this.failFollowerRequest(wc, request.requestId, request.networkId, BLOCKED_BY_CLIENT);
+  }
+
+  private async passThroughOutsideMatcher(
+    wc: T,
+    requestId: string,
+    params: Record<string, unknown>,
+    ctx: DedupViewportContext<T> | null,
+  ): Promise<void> {
+    const replication = ctx?.active ? ctx.leaderReplication : undefined;
+    const req = (params.request ?? {}) as Record<string, unknown>;
+    const method = typeof req.method === 'string' ? req.method.toUpperCase() : 'GET';
+    if (!ctx || replication?.role !== REPLICATION_ROLE.follower || !MUTATION_METHODS.has(method)) {
+      await this.safeContinueRequest(wc, requestId);
+      return;
+    }
+    this.notifyDivergenceIsolated({
+      tabId: ctx.tabId,
+      wcId: wc.id,
+      reason: 'follower-uninstrumented',
+      policy: replication.followerPolicy,
+      ordinal: 0,
+      method,
+      url: typeof req.url === 'string' ? req.url : '',
+    });
+    if (replication.followerPolicy === FOLLOWER_POLICY.failOpen) {
+      await this.safeContinueRequest(wc, requestId);
+      return;
+    }
+    const networkId = typeof params.networkId === 'string' ? params.networkId : requestId;
+    await this.failFollowerRequest(wc, requestId, networkId, BLOCKED_BY_CLIENT);
+  }
+
+  private reportFollowerDivergence(
+    wc: T,
+    request: FollowerRequest,
+    replication: LeaderReplication,
+    ordinal: number,
+    reason: DivergenceReason,
+  ): void {
+    this.notifyDivergenceIsolated({
+      tabId: request.tabId,
+      wcId: wc.id,
+      reason,
+      policy: replication.followerPolicy,
+      ordinal,
+      method: request.method,
+      url: request.url,
+    });
+  }
+
+  private async failFollowerRequest(wc: T, requestId: string, networkId: string, errorReason: string): Promise<void> {
+    if (await this.safeFailRequest(wc, requestId, errorReason)) {
+      this.notifyFollowerBlockedIsolated(wc.id, networkId);
+    }
+  }
+
+  private notifyFollowerBlockedIsolated(wcId: number, networkId: string): void {
+    try {
+      this.options.onFollowerBlocked?.(wcId, networkId);
+    } catch {
+      return;
+    }
+  }
+
+  private notifyDivergenceIsolated(report: DivergenceReport): void {
+    try {
+      this.options.onDivergence?.(report);
+    } catch {
+      return;
+    }
+  }
+
+  private async safeFailRequest(wc: T, requestId: string, errorReason: string): Promise<boolean> {
+    if (wc.isDestroyed() || !this.coordinator.isAttached(wc)) return false;
+    return this.sendFetchCommand(wc, 'Fetch.failRequest', { requestId, errorReason }).then(
+      () => true,
+      requestAlreadyClosedByRenderer,
+    );
   }
 
   private notifyReplayObserversIsolated(wcId: number, networkId: string, dedupIdentityKey: string): void {
@@ -1061,7 +1392,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
 
     try {
       if (responseErrorReason || !this.enabledWcIds.has(wc.id) || slot.removed) {
-        this.finalizeSlot(slot, FAIL_RESPONSE, 0);
+        this.finalizeSlot(slot, responseErrorReason ? networkFailure(responseErrorReason) : FAIL_RESPONSE, 0);
         return;
       }
 
@@ -1074,7 +1405,7 @@ export class RequestDedupMiddleware<T extends DebuggerTarget = WebContents> {
         .filter((h) => typeof h.name === 'string' && typeof h.value === 'string')
         .map((h) => ({ name: h.name!, value: h.value! }));
 
-      if (!isCacheableDedupStatus(responseCode)) {
+      if (!isCacheableDedupStatus(responseCode) && !(slot.mirrorsErrorStatus && isMirrorableErrorStatus(responseCode))) {
         this.finalizeSlot(slot, FAIL_RESPONSE, 0);
         return;
       }

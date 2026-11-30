@@ -266,6 +266,15 @@ export interface DownloadProgressInfo {
   savePath?: string | null;
 }
 
+export const DEDUP_MODE = { symmetric: 'symmetric', leader: 'leader' } as const;
+export type DedupMode = (typeof DEDUP_MODE)[keyof typeof DEDUP_MODE];
+
+export interface TabDedupReplication {
+  mode: DedupMode;
+  followerPolicy: 'fail-closed' | 'fail-open';
+  followerDeadlineMs: number;
+}
+
 export interface TabSnapshot {
   id: string;
   title: string;
@@ -285,6 +294,7 @@ export interface TabSnapshot {
   devtoolsTarget: ViewportRole;
   audioSource: ViewportRole | 'muted';
   dedupCount: number;
+  dedupReplication?: TabDedupReplication;
   zoomFactor?: number;
   loadError?: TabLoadError | null;
   viewportReport?: Partial<Record<ViewportRole, ViewportSizingSummary>>;

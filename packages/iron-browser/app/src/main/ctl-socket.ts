@@ -7,10 +7,14 @@ import type {
   CtlRpcRequest,
   CtlRpcResponse,
   NetworkConditionPreset,
+  DedupMode,
   SessionMode,
+  TabDedupReplication,
   ViewMode,
   ViewportRole,
 } from '../shared/types';
+import { DEDUP_MODE } from '../shared/types';
+import { FOLLOWER_POLICY, type FollowerDeadlinePolicy } from './request-dedup';
 import type { CustomNetworkInput } from './slow-device-emulation';
 import {
   resolveCrashDumpsDir,
@@ -45,7 +49,46 @@ const BROWSER_OPEN_ALLOWED_KEYS = new Set([
   'portrait_size',
   'landscape_size',
   'background',
+  'dedup',
 ]);
+const BROWSER_OPEN_DEDUP_ALLOWED_KEYS = new Set(['mode', 'follower_policy', 'follower_deadline_ms']);
+const FOLLOWER_DEADLINE_MS_RANGE = { min: 100, max: 30_000 } as const;
+
+const DEDUP_MODES: ReadonlySet<string> = new Set(Object.values(DEDUP_MODE));
+const FOLLOWER_POLICIES: ReadonlySet<string> = new Set(Object.values(FOLLOWER_POLICY));
+
+function pickAllowedString<V extends string>(value: unknown, allowed: ReadonlySet<string>, message: string): V | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !allowed.has(value)) throw new Error(message);
+  return value as V;
+}
+
+function pickFollowerDeadlineMs(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  const { min, max } = FOLLOWER_DEADLINE_MS_RANGE;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`dedup.follower_deadline_ms must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function validateDedupReplicationInput(raw: unknown): Partial<TabDedupReplication> | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('dedup must be an object');
+  }
+  const input = raw as Record<string, unknown>;
+  assertAllowedKeys(input, BROWSER_OPEN_DEDUP_ALLOWED_KEYS, 'browser_open.dedup');
+  return {
+    mode: pickAllowedString<DedupMode>(input.mode, DEDUP_MODES, "dedup.mode must be 'symmetric' or 'leader'"),
+    followerPolicy: pickAllowedString<FollowerDeadlinePolicy>(
+      input.follower_policy,
+      FOLLOWER_POLICIES,
+      "dedup.follower_policy must be 'fail-closed' or 'fail-open'",
+    ),
+    followerDeadlineMs: pickFollowerDeadlineMs(input.follower_deadline_ms),
+  };
+}
 const VIEWPORT_SIZE_ALLOWED_KEYS = new Set(['width', 'height', 'dpr']);
 const BROWSER_METRICS_ALLOWED_KEYS = new Set(['tab_id']);
 const BROWSER_EFFECTS_ALLOWED_KEYS = new Set(['tab_id', 'reset', 'limit']);
@@ -80,6 +123,27 @@ export function resolveControlSocketPath(): string {
   }
   const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
   return path.join(os.tmpdir(), `iron-browser-${uid}`, 'ctl.sock');
+}
+
+const UNIX_SOCKET_PATH_LIMIT_BYTES: Partial<Record<NodeJS.Platform, number>> = { darwin: 103, linux: 107 };
+export const MAX_UNIX_SOCKET_PATH_BYTES = UNIX_SOCKET_PATH_LIMIT_BYTES[process.platform] ?? UNIX_SOCKET_PATH_LIMIT_BYTES.darwin!;
+const tolerateTransientClientDisconnect = (): undefined => undefined;
+
+function writeToleratingBrokenPipe(socket: net.Socket, frame: Buffer): void {
+  try {
+    socket.write(frame);
+  } catch {
+    return;
+  }
+}
+
+export function assertControlSocketPathFits(socketPath: string): void {
+  const bytes = Buffer.byteLength(socketPath, 'utf8');
+  if (bytes > MAX_UNIX_SOCKET_PATH_BYTES) {
+    throw new Error(
+      `control socket path is ${bytes} bytes, over the ${MAX_UNIX_SOCKET_PATH_BYTES}-byte Unix socket path limit: ${socketPath}`,
+    );
+  }
 }
 
 function ensureSecureSocketDir(dir: string): void {
@@ -173,6 +237,7 @@ export class ControlSocketServer {
   }
 
   async start(): Promise<string> {
+    assertControlSocketPathFits(this.socketPath);
     const dir = path.dirname(this.socketPath);
     ensureSecureSocketDir(dir);
 
@@ -212,11 +277,7 @@ export class ControlSocketServer {
               message: err instanceof Error ? err.message : 'invalid frame',
             },
           };
-          try {
-            socket.write(encodeFrame(resp));
-          } catch {
-            // Ignore write errors on broken pipe.
-          }
+          writeToleratingBrokenPipe(socket, encodeFrame(resp));
           socket.destroy();
           return;
         }
@@ -226,9 +287,7 @@ export class ControlSocketServer {
         }
       });
 
-      socket.on('error', () => {
-        // Ignore transient client disconnects.
-      });
+      socket.on('error', tolerateTransientClientDisconnect);
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -409,6 +468,7 @@ export class ControlSocketServer {
           portraitSize: validateViewportSizeInput(params.portrait_size, 'portrait_size'),
           landscapeSize: validateViewportSizeInput(params.landscape_size, 'landscape_size'),
           activate: params.background !== true,
+          dedupReplication: validateDedupReplicationInput(params.dedup),
         });
         const viewportReport = await this.tabManager
           .refreshTabViewportReport(opened.tabId, 200)
@@ -1232,7 +1292,7 @@ export class ControlSocketServer {
     if (params.reset === true) {
       this.tabManager.effectLedger.resetTab(tabId);
     }
-    return { ...result, reset: params.reset === true };
+    return { ...result, sessionMode: this.tabManager.getTabSessionMode(tabId), reset: params.reset === true };
   }
 
   close(): void {
