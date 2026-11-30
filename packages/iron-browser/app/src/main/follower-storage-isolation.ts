@@ -18,7 +18,10 @@ export function isolateFollowerStorageChannels(scope: IsolationScope, prefix: st
   const undo: Array<() => void> = [];
   const redefine = (owner: object, key: string, descriptor: PropertyDescriptor) => {
     const original = Object.getOwnPropertyDescriptor(owner, key);
+    const installed = descriptor.value;
     undo.push(() => {
+      const wrappedSinceByAnotherShim = installed !== undefined && (owner as Record<string, unknown>)[key] !== installed;
+      if (wrappedSinceByAnotherShim) return;
       if (original) Object.defineProperty(owner, key, original);
       else delete (owner as Record<string, unknown>)[key];
     });

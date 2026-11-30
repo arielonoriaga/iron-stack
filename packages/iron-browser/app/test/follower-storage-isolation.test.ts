@@ -161,6 +161,19 @@ describe('follower storage and channel isolation', () => {
     expect(env.opened).toEqual([undefined]);
   });
 
+  test('restore keeps a Storage wrapper another shim installed on top of the follower routing', () => {
+    const env = isolatedScope();
+    const routed = FakeStorage.prototype.getItem;
+    const relayWrapper = function relayGetItem(this: FakeStorage, key: string) {
+      return routed.call(this, key);
+    };
+    FakeStorage.prototype.getItem = relayWrapper;
+    env.scope[RESTORE_KEY]();
+    expect(FakeStorage.prototype.getItem).toBe(relayWrapper);
+    env.shared.setItem('k', 'v');
+    expect(env.shared.getItem('k')).toBe('v');
+  });
+
   test('restore puts the native channel and storage back and stops intercepting events', () => {
     const env = isolatedScope();
     isolateFollowerStorageChannels(env.scope, PREFIX, RESTORE_KEY);
