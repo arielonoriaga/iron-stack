@@ -117,6 +117,7 @@ import { HeapProfilerManager, type HeapAction } from './heap-profiler';
 import { MirrorRelay, type MirrorViewportLookup } from './mirror-relay';
 import { resolveCrossOriginFrameTarget, type FrameInputTarget } from './oopif-input-target';
 import { PANE_EFFECT_SIDE, paneEffectAllowed } from './pane-effect-claim';
+import { leaderOwnsFollowerAuth, NAV_SYNC, navigationSyncAction, reconcileMayMovePane } from './leader-navigation';
 import {
   FOLLOWER_POLICY,
   INFLIGHT_WAIT_TIMEOUT_MS,
@@ -257,6 +258,72 @@ function closeWebContentsIfOpen(wc: WebContents): void {
 }
 
 const NAV_MIRROR_SUPPRESS_MS = 3500;
+const FOLLOWER_ROUTE_PULLBACK_SETTLE_MS = 1000;
+const SPA_ROUTE_SETTLE_MS = 260;
+const MISS_RECONCILE_COOLDOWN_MS = 60_000;
+const MISS_TARGET_NOT_FOUND_SUFFIX = ':target-not-found';
+const DUAL_VIEW: ViewMode = 'dual';
+const NAVIGATION_EVENT = { followerRoutePulledBack: 'follower_route_pulled_back' } as const;
+
+interface MemoryAuthBounceCheck {
+  readonly tab: ManagedTab;
+  readonly pairedRole: ViewportRole;
+  readonly wc: WebContents;
+  readonly targetWc: WebContents;
+  readonly targetUrl: string;
+  readonly beforeTargetUrl: string;
+  readonly ssAgeAtSyncMs: number;
+  readonly transitioned: boolean;
+}
+
+function urlPathname(url: string): string | null {
+  return URL.canParse(url) ? new URL(url).pathname : null;
+}
+
+function routerReplaceScript(url: string): string {
+  return `(() => {
+    const u = ${JSON.stringify(url)};
+    if (location.href === u) return true;
+    if (new URL(u).origin !== location.origin) return false;
+    history.replaceState(history.state, '', u);
+    window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+    return true;
+  })()`;
+}
+
+function inPageNavigationScript(url: string): string {
+  return `(async () => {
+    const u = ${JSON.stringify(url)};
+    if (location.href === u) return true;
+    if (!document.body) return false;
+    const a = document.createElement('a');
+    a.href = u;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    let delegatedHandled = false;
+    const onWinClick = (ev) => {
+      if (ev.defaultPrevented) {
+        delegatedHandled = true;
+      } else {
+        ev.preventDefault();
+      }
+    };
+    window.addEventListener('click', onWinClick, { once: true });
+    try {
+      a.click();
+    } finally {
+      window.removeEventListener('click', onWinClick);
+      a.remove();
+    }
+    if (!delegatedHandled && location.href !== u) {
+      history.pushState(history.state, '', u);
+      window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+    }
+    await new Promise((r) => setTimeout(r, 0));
+    return true;
+  })()`;
+}
+
 const SPA_MEMORY_AUTH_RELOAD = {
   sessionStorageWriteWindowMs: 1500,
   delegatedRouterSettleMs: 400,
@@ -723,6 +790,155 @@ export class TabManager implements MirrorViewportLookup {
   private setInPageSyncTimer(tabId: string, timer: ReturnType<typeof setTimeout>): void {
     this.clearInPageSyncTimer(tabId);
     this.pendingInPageSyncTimers.set(tabId, timer);
+  }
+
+  private convergePortraitOntoLaunchRedirectOnce(
+    tab: ManagedTab,
+    role: ViewportRole,
+    navUrl: string,
+    wc: WebContents,
+    now: number,
+  ): void {
+    const lc = tab.launchConvergence;
+    if (!lc || lc.converged || tab.session !== 'shared') return;
+    if (role === 'landscape' && lc.landscapeStarted) {
+      if (navUrl === lc.requestedUrl) {
+        tab.launchConvergence = null;
+      } else {
+        lc.landscapeFinalUrl = navUrl;
+        lc.converged = true;
+        const pView = tab.portraitView;
+        if (pView && !pView.webContents.isDestroyed() && pView.webContents.getURL() !== navUrl) {
+          tab.navSuppressUntil.portrait = now + NAV_MIRROR_SUPPRESS_MS;
+          tab.navSuppressUrl.portrait = navUrl;
+          this.tabEventBus.publish({
+            tabId: tab.id,
+            viewport: 'portrait',
+            domain: 'navigation',
+            kind: 'redirect_converged',
+            summary: navUrl,
+          });
+          this.loadViewportUrl(pView.webContents, navUrl);
+        }
+      }
+    } else if (
+      role === 'portrait' &&
+      lc.portraitStarted &&
+      lc.landscapeFinalUrl !== null &&
+      lc.landscapeFinalUrl !== navUrl
+    ) {
+      lc.converged = true;
+      tab.navSuppressUntil.portrait = now + NAV_MIRROR_SUPPRESS_MS;
+      tab.navSuppressUrl.portrait = lc.landscapeFinalUrl;
+      this.tabEventBus.publish({
+        tabId: tab.id,
+        viewport: 'portrait',
+        domain: 'navigation',
+        kind: 'redirect_converged',
+        summary: lc.landscapeFinalUrl,
+      });
+      this.loadViewportUrl(wc, lc.landscapeFinalUrl);
+    }
+  }
+
+  private async reloadPairedWhenMemoryAuthBouncedBack(sync: MemoryAuthBounceCheck): Promise<void> {
+    const { tab, pairedRole, targetWc, targetUrl } = sync;
+    const sessionStorageWrittenWithRoute =
+      sync.ssAgeAtSyncMs >= 0 && sync.ssAgeAtSyncMs <= SPA_MEMORY_AUTH_RELOAD.sessionStorageWriteWindowMs;
+    const authReloadNeeded = !leaderOwnsFollowerAuth(tab.dedupReplication.mode);
+    if (!sync.transitioned || tab.session !== 'shared' || !sessionStorageWrittenWithRoute || !authReloadNeeded) return;
+    await new Promise<void>((r) => setTimeout(r, SPA_MEMORY_AUTH_RELOAD.delegatedRouterSettleMs));
+    if (!this.pairedBouncedBackBeforeMemoryAuthHydrated(sync)) return;
+    const now = Date.now();
+    const reconcileKey = `spa:${tab.id}:${pairedRole}:${targetUrl}`;
+    if (now - (this.routeReconcileCooldowns.get(reconcileKey) ?? 0) <= SPA_MEMORY_AUTH_RELOAD.reloadCooldownMs) return;
+    this.routeReconcileCooldowns.set(reconcileKey, now);
+    tab.navSuppressUntil[pairedRole] = now + NAV_MIRROR_SUPPRESS_MS;
+    tab.navSuppressUrl[pairedRole] = targetUrl;
+    this.tabEventBus.publish({
+      tabId: tab.id,
+      viewport: pairedRole,
+      domain: 'navigation',
+      kind: 'spa_auth_reconcile',
+      summary: targetUrl,
+    });
+    this.loadViewportUrl(targetWc, targetUrl);
+  }
+
+  private pairedBouncedBackBeforeMemoryAuthHydrated(sync: MemoryAuthBounceCheck): boolean {
+    const { tab, wc, targetWc, targetUrl } = sync;
+    return (
+      !this.disposed &&
+      !targetWc.isDestroyed() &&
+      !wc.isDestroyed() &&
+      tab.mode === DUAL_VIEW &&
+      tab.mirror &&
+      tab.session === 'shared' &&
+      !tab.sleeping &&
+      wc.getURL() === targetUrl &&
+      targetWc.getURL() === sync.beforeTargetUrl &&
+      targetWc.getURL() !== targetUrl &&
+      !this.wcLoadStates.has(targetWc.id) &&
+      !this.pendingReloads.has(tab.id) &&
+      !this.pendingInPageSyncTimers.has(tab.id)
+    );
+  }
+
+  private followerNavigationHandled(tab: ManagedTab, role: ViewportRole, isInPage: boolean): boolean {
+    const action = navigationSyncAction({
+      dedupMode: tab.dedupReplication.mode,
+      leaderRole: EFFECT_LEADER_PANE,
+      sourceRole: role,
+      isInPage,
+    });
+    if (action === NAV_SYNC.pullFollowerBackToLeader) this.schedulePullFollowerToLeaderRoute(tab.id, role);
+    return action !== NAV_SYNC.pushToPairedPane;
+  }
+
+  private schedulePullFollowerToLeaderRoute(tabId: string, followerRole: ViewportRole): void {
+    const timer = setTimeout(() => {
+      if (this.pendingInPageSyncTimers.get(tabId) === timer) this.pendingInPageSyncTimers.delete(tabId);
+      const tab = this.getTab(tabId);
+      if (this.disposed || !tab || tab.sleeping || tab.mode !== DUAL_VIEW || !tab.mirror || this.pendingReloads.has(tabId)) return;
+      const leaderWc = this.getViewportWebContents(tabId, EFFECT_LEADER_PANE);
+      const followerWc = this.getViewportWebContents(tabId, followerRole);
+      if (!leaderWc || !followerWc || leaderWc.isLoading() || this.wcLoadStates.has(leaderWc.id)) return;
+      const leaderUrl = leaderWc.getURL();
+      if (followerWc.getURL() === leaderUrl || !parseHttpOrigin(leaderUrl)) return;
+      tab.navSuppressUntil[followerRole] = Date.now() + NAV_MIRROR_SUPPRESS_MS;
+      tab.navSuppressUrl[followerRole] = leaderUrl;
+      this.tabEventBus.publish({
+        tabId,
+        viewport: followerRole,
+        domain: 'navigation',
+        kind: NAVIGATION_EVENT.followerRoutePulledBack,
+        summary: leaderUrl,
+      });
+      void this.transitionPaneInPage(tab, followerRole, followerWc, leaderUrl, routerReplaceScript);
+    }, FOLLOWER_ROUTE_PULLBACK_SETTLE_MS);
+    timer.unref?.();
+    this.setInPageSyncTimer(tabId, timer);
+  }
+
+  private async transitionPaneInPage(
+    tab: ManagedTab,
+    role: ViewportRole,
+    wc: WebContents,
+    url: string,
+    script: (url: string) => string = inPageNavigationScript,
+  ): Promise<boolean> {
+    const replayToken = this.mirrorRelay.beginOpaqueReplay(wc);
+    tab.spaSyncInFlight[role] = true;
+    try {
+      const transitioned = Boolean(await wc.executeJavaScript(script(url), true));
+      await new Promise<void>((r) => setTimeout(r, 0));
+      return transitioned;
+    } catch {
+      return false;
+    } finally {
+      tab.spaSyncInFlight[role] = false;
+      this.mirrorRelay.endPaneReplay(wc, replayToken);
+    }
   }
 
   private resetSpaSyncChain(tab: ManagedTab): void {
@@ -1338,14 +1554,9 @@ export class TabManager implements MirrorViewportLookup {
               : undefined;
           this.history = recordHistoryEntry(this.history, navUrl, commitTitle);
         }
-      } else if (
-        role === 'portrait' &&
-        tab.mode === 'dual' &&
-        navUrl === tab.url
-      ) {
-        // Portrait converged onto the active landscape URL (e.g. after route reconciliation); clear stale miss.
-        this.clearTabMirrorMiss(tab.id);
       }
+      const portraitConvergedOntoLandscapeUrl = role === 'portrait' && tab.mode === DUAL_VIEW && navUrl === tab.url;
+      if (portraitConvergedOntoLandscapeUrl) this.clearTabMirrorMiss(tab.id);
       this.emitState();
 
       if (tab.mode !== 'dual' || !tab.mirror) return;
@@ -1355,51 +1566,8 @@ export class TabManager implements MirrorViewportLookup {
       const now = Date.now();
       const isHttpNav = navUrl.startsWith('http://') || navUrl.startsWith('https://');
 
-      // One-shot launch redirect convergence: when a programmatic dual navigation 302-redirects
-      // on landscape (e.g. demo launcher -> ?user=...&token=...), converge portrait onto landscape's
-      // final URL at most ONCE per programmatic navigation so mobile U_L -> U_P redirects never ping-pong.
       if (now < tab.navSuppressUntil[role]) {
-        const lc = tab.launchConvergence;
-        if (!isInPage && lc && !lc.converged && tab.session === 'shared' && isHttpNav) {
-          if (role === 'landscape' && lc.landscapeStarted) {
-            if (navUrl === lc.requestedUrl) {
-              tab.launchConvergence = null;
-            } else {
-              lc.landscapeFinalUrl = navUrl;
-              lc.converged = true;
-              const pView = tab.portraitView;
-              if (pView && !pView.webContents.isDestroyed() && pView.webContents.getURL() !== navUrl) {
-                tab.navSuppressUntil.portrait = now + NAV_MIRROR_SUPPRESS_MS;
-                tab.navSuppressUrl.portrait = navUrl;
-                this.tabEventBus.publish({
-                  tabId: tab.id,
-                  viewport: 'portrait',
-                  domain: 'navigation',
-                  kind: 'redirect_converged',
-                  summary: navUrl,
-                });
-                this.loadViewportUrl(pView.webContents, navUrl);
-              }
-            }
-          } else if (
-            role === 'portrait' &&
-            lc.portraitStarted &&
-            lc.landscapeFinalUrl !== null &&
-            lc.landscapeFinalUrl !== navUrl
-          ) {
-            lc.converged = true;
-            tab.navSuppressUntil.portrait = now + NAV_MIRROR_SUPPRESS_MS;
-            tab.navSuppressUrl.portrait = lc.landscapeFinalUrl;
-            this.tabEventBus.publish({
-              tabId: tab.id,
-              viewport: 'portrait',
-              domain: 'navigation',
-              kind: 'redirect_converged',
-              summary: lc.landscapeFinalUrl,
-            });
-            this.loadViewportUrl(wc, lc.landscapeFinalUrl);
-          }
-        }
+        if (!isInPage && isHttpNav) this.convergePortraitOntoLaunchRedirectOnce(tab, role, navUrl, wc, now);
         const shouldSuppress =
           !isInPage ||
           tab.navSuppressUrl[role] === null ||
@@ -1410,6 +1578,8 @@ export class TabManager implements MirrorViewportLookup {
         }
       }
 
+      if (this.followerNavigationHandled(tab, role, isInPage)) return;
+
       const pairedRole: ViewportRole = role === 'portrait' ? 'landscape' : 'portrait';
       const pairedView = pairedRole === 'portrait' ? tab.portraitView : tab.landscapeView;
       if (!pairedView || pairedView.webContents.isDestroyed()) return;
@@ -1418,7 +1588,6 @@ export class TabManager implements MirrorViewportLookup {
         return;
       }
 
-      // Only mirror http/https navigations across viewports.
       if (!isHttpNav) return;
 
       if (!isInPage) {
@@ -1429,9 +1598,6 @@ export class TabManager implements MirrorViewportLookup {
         return;
       }
 
-      // In-page SPA pushState/replaceState: allow 260ms for mirrored click or chained router
-      // redirects to settle, then transition the paired SPA in-page (supporting both delegated
-      // anchor routers like SvelteKit and popstate routers like React/Next/Vue) without reload.
       this.clearInPageSyncTimer(tab.id);
       if (now - tab.spaSyncChain.lastTs > 1500) {
         tab.spaSyncChain = { count: 0, lastTs: 0 };
@@ -1493,53 +1659,7 @@ export class TabManager implements MirrorViewportLookup {
           const ssAgeAtSyncMs =
             nowTimer - this.tabEventBus.getLastSessionStorageWriteMs(freshTab.id);
           void (async () => {
-            const replayToken = this.mirrorRelay.beginOpaqueReplay(targetWc);
-            freshTab.spaSyncInFlight[pairedRole] = true;
-            let transitioned = false;
-            try {
-              const encodedUrl = JSON.stringify(targetUrl);
-              transitioned = Boolean(
-                await targetWc.executeJavaScript(
-                  `(async () => {
-                    const u = ${encodedUrl};
-                    if (location.href === u) return true;
-                    if (!document.body) return false;
-                    const a = document.createElement('a');
-                    a.href = u;
-                    a.style.display = 'none';
-                    document.body.appendChild(a);
-                    let delegatedHandled = false;
-                    const onWinClick = (ev) => {
-                      if (ev.defaultPrevented) {
-                        delegatedHandled = true;
-                      } else {
-                        ev.preventDefault();
-                      }
-                    };
-                    window.addEventListener('click', onWinClick, { once: true });
-                    try {
-                      a.click();
-                    } finally {
-                      window.removeEventListener('click', onWinClick);
-                      a.remove();
-                    }
-                    if (!delegatedHandled && location.href !== u) {
-                      history.pushState(history.state, '', u);
-                      window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
-                    }
-                    await new Promise((r) => setTimeout(r, 0));
-                    return true;
-                  })()`,
-                  true,
-                ),
-              );
-              await new Promise<void>((r) => setTimeout(r, 0));
-            } catch {
-              transitioned = false;
-            } finally {
-              freshTab.spaSyncInFlight[pairedRole] = false;
-              this.mirrorRelay.endPaneReplay(targetWc, replayToken);
-            }
+            const transitioned = await this.transitionPaneInPage(freshTab, pairedRole, targetWc, targetUrl);
 
             if (
               !transitioned &&
@@ -1554,48 +1674,22 @@ export class TabManager implements MirrorViewportLookup {
               return;
             }
 
-            const sessionStorageWrittenWithRoute =
-              ssAgeAtSyncMs >= 0 && ssAgeAtSyncMs <= SPA_MEMORY_AUTH_RELOAD.sessionStorageWriteWindowMs;
-            if (transitioned && freshTab.session === 'shared' && sessionStorageWrittenWithRoute) {
-              await new Promise<void>((r) => setTimeout(r, SPA_MEMORY_AUTH_RELOAD.delegatedRouterSettleMs));
-              const pairedBouncedBackBeforeMemoryAuthHydrated =
-                !this.disposed &&
-                !targetWc.isDestroyed() &&
-                !wc.isDestroyed() &&
-                freshTab.mode === 'dual' &&
-                freshTab.mirror &&
-                freshTab.session === 'shared' &&
-                !freshTab.sleeping &&
-                wc.getURL() === targetUrl &&
-                targetWc.getURL() === beforeTargetUrl &&
-                targetWc.getURL() !== targetUrl &&
-                !this.wcLoadStates.has(targetWc.id) &&
-                !this.pendingReloads.has(tabId) &&
-                !this.pendingInPageSyncTimers.has(tabId);
-              if (pairedBouncedBackBeforeMemoryAuthHydrated) {
-                const nowReconcile = Date.now();
-                const reconcileKey = `spa:${freshTab.id}:${pairedRole}:${targetUrl}`;
-                if (nowReconcile - (this.routeReconcileCooldowns.get(reconcileKey) ?? 0) > SPA_MEMORY_AUTH_RELOAD.reloadCooldownMs) {
-                  this.routeReconcileCooldowns.set(reconcileKey, nowReconcile);
-                  freshTab.navSuppressUntil[pairedRole] = nowReconcile + NAV_MIRROR_SUPPRESS_MS;
-                  freshTab.navSuppressUrl[pairedRole] = targetUrl;
-                  this.tabEventBus.publish({
-                    tabId: freshTab.id,
-                    viewport: pairedRole,
-                    domain: 'navigation',
-                    kind: 'spa_auth_reconcile',
-                    summary: targetUrl,
-                  });
-                  this.loadViewportUrl(targetWc, targetUrl);
-                }
-              }
-            }
+            await this.reloadPairedWhenMemoryAuthBouncedBack({
+              tab: freshTab,
+              pairedRole,
+              wc,
+              targetWc,
+              targetUrl,
+              beforeTargetUrl,
+              ssAgeAtSyncMs,
+              transitioned,
+            });
           })();
           return;
         }
 
         this.loadViewportUrl(targetWc, targetUrl);
-      }, 260);
+      }, SPA_ROUTE_SETTLE_MS);
       timer.unref?.();
       this.setInPageSyncTimer(tab.id, timer);
     };
@@ -2094,60 +2188,53 @@ export class TabManager implements MirrorViewportLookup {
       }
     }
 
-    // Post-miss state & route reconciliation: if an interactive element is missing in the paired
-    // viewport AND the two viewports have diverged onto different same-origin routes (e.g. one
-    // viewport unlocked past `/login` onto `/pos/cart` while the other stayed on `/login`),
-    // converge the lagging viewport onto the source viewport's URL once per route pair.
-    if (sourceWcId !== undefined && info.reason.endsWith(':target-not-found')) {
-      const hit = this.findTabAndRoleByWcId(sourceWcId);
-      if (
-        hit &&
-        hit.tab.id === tabId &&
-        hit.tab.mode === 'dual' &&
-        hit.tab.mirror &&
-        hit.tab.session === 'shared' &&
-        !hit.tab.sleeping &&
-        hit.pairedWc &&
-        !hit.pairedWc.isDestroyed() &&
-        !hit.wc.isDestroyed() &&
-        !hit.wc.isLoading() &&
-        !hit.pairedWc.isLoading() &&
-        !this.wcLoadStates.has(hit.wc.id) &&
-        !this.wcLoadStates.has(hit.pairedWc.id) &&
-        !this.pendingReloads.has(tabId)
-      ) {
-        const sourceUrl = hit.wc.getURL();
-        const pairedUrl = hit.pairedWc.getURL();
-        const sourceOrigin = parseHttpOrigin(sourceUrl);
-        const pairedOrigin = parseHttpOrigin(pairedUrl);
-        if (sourceOrigin && sourceOrigin === pairedOrigin) {
-          try {
-            const sourceParsed = new URL(sourceUrl);
-            const pairedParsed = new URL(pairedUrl);
-            if (sourceParsed.pathname !== pairedParsed.pathname) {
-              const pairedRole: ViewportRole = hit.role === 'portrait' ? 'landscape' : 'portrait';
-              const now = Date.now();
-              const routeKey = `miss:${tabId}:${pairedRole}:${sourceParsed.pathname}->${pairedParsed.pathname}`;
-              if (now - (this.routeReconcileCooldowns.get(routeKey) ?? 0) > 60_000) {
-                this.routeReconcileCooldowns.set(routeKey, now);
-                hit.tab.navSuppressUntil[pairedRole] = now + NAV_MIRROR_SUPPRESS_MS;
-                hit.tab.navSuppressUrl[pairedRole] = sourceUrl;
-                this.tabEventBus.publish({
-                  tabId,
-                  viewport: pairedRole,
-                  domain: 'navigation',
-                  kind: 'miss_reconcile',
-                  summary: sourceUrl,
-                });
-                this.loadViewportUrl(hit.pairedWc, sourceUrl);
-              }
-            }
-          } catch {
-            // Ignore malformed URLs.
-          }
-        }
-      }
+    if (sourceWcId !== undefined && info.reason.endsWith(MISS_TARGET_NOT_FOUND_SUFFIX)) {
+      this.convergeLaggingPaneOntoMissSourceRoute(tabId, sourceWcId);
     }
+  }
+
+  private convergeLaggingPaneOntoMissSourceRoute(tabId: string, sourceWcId: number): void {
+    const hit = this.findTabAndRoleByWcId(sourceWcId);
+    if (!hit || hit.tab.id !== tabId || !hit.pairedWc || !this.panesSettledForMissReconcile(tabId, hit.tab, hit.wc, hit.pairedWc)) return;
+    const sourceUrl = hit.wc.getURL();
+    const pairedUrl = hit.pairedWc.getURL();
+    const sourceOrigin = parseHttpOrigin(sourceUrl);
+    if (!sourceOrigin || sourceOrigin !== parseHttpOrigin(pairedUrl)) return;
+    const sourcePath = urlPathname(sourceUrl);
+    const pairedPath = urlPathname(pairedUrl);
+    if (sourcePath === null || pairedPath === null || sourcePath === pairedPath) return;
+    const pairedRole: ViewportRole = hit.role === 'portrait' ? 'landscape' : 'portrait';
+    if (!reconcileMayMovePane(hit.tab.dedupReplication.mode, EFFECT_LEADER_PANE, pairedRole)) return;
+    const now = Date.now();
+    const routeKey = `miss:${tabId}:${pairedRole}:${sourcePath}->${pairedPath}`;
+    if (now - (this.routeReconcileCooldowns.get(routeKey) ?? 0) <= MISS_RECONCILE_COOLDOWN_MS) return;
+    this.routeReconcileCooldowns.set(routeKey, now);
+    hit.tab.navSuppressUntil[pairedRole] = now + NAV_MIRROR_SUPPRESS_MS;
+    hit.tab.navSuppressUrl[pairedRole] = sourceUrl;
+    this.tabEventBus.publish({
+      tabId,
+      viewport: pairedRole,
+      domain: 'navigation',
+      kind: 'miss_reconcile',
+      summary: sourceUrl,
+    });
+    this.loadViewportUrl(hit.pairedWc, sourceUrl);
+  }
+
+  private panesSettledForMissReconcile(tabId: string, tab: ManagedTab, wc: WebContents, pairedWc: WebContents): boolean {
+    return (
+      tab.mode === DUAL_VIEW &&
+      tab.mirror &&
+      tab.session === 'shared' &&
+      !tab.sleeping &&
+      !pairedWc.isDestroyed() &&
+      !wc.isDestroyed() &&
+      !wc.isLoading() &&
+      !pairedWc.isLoading() &&
+      !this.wcLoadStates.has(wc.id) &&
+      !this.wcLoadStates.has(pairedWc.id) &&
+      !this.pendingReloads.has(tabId)
+    );
   }
 
   getTelemetrySnapshot(): TelemetrySnapshot | null {

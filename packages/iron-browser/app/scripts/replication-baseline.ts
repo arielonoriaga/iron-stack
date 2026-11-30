@@ -106,6 +106,8 @@ interface ScenarioResult {
   interact: unknown;
   paneProbes: Record<Pane, unknown>;
   paneStatesEqual: boolean | null;
+  unequalPaneStates?: unknown[] | null;
+  navigationEvents: Record<string, number>;
   error?: string;
 }
 
@@ -117,6 +119,8 @@ const VIEWPORT_AGNOSTIC_STATE =
   'forms:[...document.querySelectorAll("input,textarea,select")].map((e)=>[e.id||e.name,e.type==="checkbox"||e.type==="radio"?e.checked:e.value]),' +
   'session:Object.keys(sessionStorage).sort().map((k)=>[k,sessionStorage.getItem(k)])}';
 const RELOAD_FOLLOWER_PANE = 'reload-follower-pane';
+const FOLLOWER_ONLY_ROUTE_CHANGE = 'follower-only-route-change';
+const FOLLOWER_ROUTE_CHANGE_SCRIPT = "(history.pushState({},'',location.pathname+'?view=follower-only'),dispatchEvent(new PopStateEvent('popstate')),true)";
 const RELOAD_AFTER_SETTLE_MS = 1000;
 const DIVERGENCE_PATH_DIGEST_HEX_CHARS = 16;
 const THROTTLED_LOAD_PATH = '/load/p2thr';
@@ -333,6 +337,22 @@ SCENARIOS.push(
       "addEventListener('storage',(e)=>{if(e.key==='p6tab-lock'){window.__guardLs=true;show();}});localStorage.setItem('p6tab-lock',String(Math.random()));" +
       "navigator.locks.request('p6tab-leader',{ifAvailable:true},(lock)=>{if(!lock){window.__guardLock=true;show();return;}return new Promise(()=>{});});" +
       'window.__ready=true;') },
+  { id: 'p7lead', row: 'P7', title: 'leader: route change in the follower only (SPA fetches on popstate)', expectedHits: 0, gesture: true,
+    settleMs: 3000, suite: SUITE.p2, clicks: [FOLLOWER_ONLY_ROUTE_CHANGE],
+    page: () => html('<p data-testid="route"></p>',
+      "const render=()=>{document.querySelector('[data-testid=route]').textContent=location.search||'home';};render();" +
+      "const report=(why)=>fetch('/api/p7lead',{method:'POST',body:why+':'+location.search});" +
+      "if(location.search)report('load');" +
+      "addEventListener('popstate',()=>{render();report('route');});" +
+      'window.__ready=true;') },
+  { id: 'p7sym', row: 'P7', title: 'symmetric: route change in one pane is still synced to the other', expectedHits: 1, gesture: true,
+    settleMs: 3000, suite: SUITE.p2, clicks: [FOLLOWER_ONLY_ROUTE_CHANGE], dedup: { mode: 'symmetric' },
+    page: () => html('<p data-testid="route"></p>',
+      "const render=()=>{document.querySelector('[data-testid=route]').textContent=location.search||'home';};render();" +
+      "const report=(why)=>fetch('/api/p7sym',{method:'POST',body:why+':'+location.search});" +
+      "if(location.search)report('load');" +
+      "addEventListener('popstate',()=>{render();report('route');});" +
+      'window.__ready=true;') },
   { id: 'p3iso', row: 'P3b', title: 'leader: isolated-session dual tab, fetch POST on one click', expectedHits: 1, gesture: true, settleMs: 3000,
     suite: 'p2', session: 'isolated', expectedDivergences: 0, page: () => clickPage(postJson('/api/p3iso', '{a:1}')) },
 );
@@ -497,6 +517,10 @@ function summarizeLedger(reply: EffectsReply, id: string): ScenarioResult['ledge
 async function clickMirrored(ctl: ControlSocketClientApi, tabId: string, selectors: string[]): Promise<unknown> {
   const replies: unknown[] = [];
   for (const selector of selectors) {
+    if (selector === FOLLOWER_ONLY_ROUTE_CHANGE) {
+      replies.push({ followerRouteChanged: await evalPane(ctl, tabId, 'portrait', FOLLOWER_ROUTE_CHANGE_SCRIPT).catch((e) => String(e)) });
+      continue;
+    }
     if (selector === RELOAD_FOLLOWER_PANE) {
       await sleep(RELOAD_AFTER_SETTLE_MS);
       await evalPane(ctl, tabId, 'portrait', '(window.__ready=false,location.reload(),true)').catch(() => undefined);
@@ -535,10 +559,23 @@ async function scenarioDivergences(ctl: ControlSocketClientApi, tabId: string, i
     .map((e) => ({ viewport: e.viewport, summary: e.summary, detail: e.detail }));
 }
 
-async function comparePaneStates(ctl: ControlSocketClientApi, tabId: string): Promise<boolean | null> {
+async function countNavigationEvents(ctl: ControlSocketClientApi, tabId: string): Promise<Record<string, number>> {
+  const reply = await ctl
+    .request<{ events?: Array<{ kind: string }> }>('browser_events', { tab_id: tabId, domain: 'navigation', limit: 200 })
+    .catch(() => ({ events: [] }));
+  const counts: Record<string, number> = {};
+  for (const e of reply.events ?? []) counts[e.kind] = (counts[e.kind] ?? 0) + 1;
+  return counts;
+}
+
+async function comparePaneStates(
+  ctl: ControlSocketClientApi,
+  tabId: string,
+): Promise<{ equal: boolean | null; states: unknown[] | null }> {
   const states = await Promise.all(PANES.map((pane) => evalPane(ctl, tabId, pane, VIEWPORT_AGNOSTIC_STATE).catch(() => null)));
-  if (states.some((state) => state === null)) return null;
-  return JSON.stringify(states[0]) === JSON.stringify(states[1]);
+  if (states.some((state) => state === null)) return { equal: null, states };
+  const equal = JSON.stringify(states[0]) === JSON.stringify(states[1]);
+  return { equal, states: equal ? null : states };
 }
 
 async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, origins: Origins, s: Scenario, dedupMode: DedupOption['mode']): Promise<ScenarioResult> {
@@ -575,7 +612,8 @@ async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, ori
           '{fired:window.__fired,answered:window.__answered||0,down:window.__down,guardBc:!!window.__guardBc,guardLs:!!window.__guardLs,guardLock:!!window.__guardLock,flushed:window.__flushed||0,dupTabNotice:!!document.querySelector("[data-testid=dup-tab]")}').catch((e) => String(e));
       }
     }
-    const paneStatesEqual = await comparePaneStates(ctl, tabId);
+    const { equal: paneStatesEqual, states: unequalPaneStates } = await comparePaneStates(ctl, tabId);
+    const navigationEvents = await countNavigationEvents(ctl, tabId);
     return {
       id: s.id,
       row: s.row,
@@ -594,6 +632,8 @@ async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, ori
       interact,
       paneProbes,
       paneStatesEqual,
+      unequalPaneStates,
+      navigationEvents,
     };
   } finally {
     await ctl.request('browser_close_tab', { tab_id: tabId }).catch(() => undefined);
@@ -679,7 +719,7 @@ try {
           ledger: { landscapeUpstream: -1, portraitUpstream: -1, sharedUpstream: -1, upstream: -1, satisfiedByDedup: -1, blockedByPolicy: -1, duplicateUpstream: -1, endpointDuplicates: -1, byTargetType: {},
             resourceTypes: {}, ledgeredViewports: 0, observedTargetTypes: [], commandFailures: {}, dedupKeyMismatches: 0 },
           ledgerMatchesServer: false, sessionMode: null, dedup: null, expectedDivergences: null, divergences: [], panesReady: { portrait: false, landscape: false }, interact: null,
-          paneProbes: { portrait: null, landscape: null }, paneStatesEqual: null, error: err instanceof Error ? err.message : String(err),
+          paneProbes: { portrait: null, landscape: null }, paneStatesEqual: null, navigationEvents: {}, error: err instanceof Error ? err.message : String(err),
         }));
         results.push(result);
         console.log(JSON.stringify({ run, id: result.id, serverHits: result.serverHits, ledger: result.ledger.upstream, divergences: result.divergences.length,
