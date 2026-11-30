@@ -331,6 +331,7 @@ SCENARIOS.push(
       "d.textContent='already open in another tab';document.body.appendChild(d);};" +
       "const bc=new BroadcastChannel('p6tab');bc.onmessage=(e)=>{window.__guardBc=true;show();if(e.data==='hello')bc.postMessage('here');};bc.postMessage('hello');" +
       "addEventListener('storage',(e)=>{if(e.key==='p6tab-lock'){window.__guardLs=true;show();}});localStorage.setItem('p6tab-lock',String(Math.random()));" +
+      "navigator.locks.request('p6tab-leader',{ifAvailable:true},(lock)=>{if(!lock){window.__guardLock=true;show();return;}return new Promise(()=>{});});" +
       'window.__ready=true;') },
   { id: 'p3iso', row: 'P3b', title: 'leader: isolated-session dual tab, fetch POST on one click', expectedHits: 1, gesture: true, settleMs: 3000,
     suite: 'p2', session: 'isolated', expectedDivergences: 0, page: () => clickPage(postJson('/api/p3iso', '{a:1}')) },
@@ -571,7 +572,7 @@ async function runScenario(ctl: ControlSocketClientApi, counter: HitCounter, ori
     if (s.id !== 'r2') {
       for (const pane of ['portrait', 'landscape'] as const) {
         paneProbes[pane] = await evalPane(ctl, tabId, pane,
-          '{fired:window.__fired,answered:window.__answered||0,down:window.__down,guardBc:!!window.__guardBc,guardLs:!!window.__guardLs,flushed:window.__flushed||0,dupTabNotice:!!document.querySelector("[data-testid=dup-tab]")}').catch((e) => String(e));
+          '{fired:window.__fired,answered:window.__answered||0,down:window.__down,guardBc:!!window.__guardBc,guardLs:!!window.__guardLs,guardLock:!!window.__guardLock,flushed:window.__flushed||0,dupTabNotice:!!document.querySelector("[data-testid=dup-tab]")}').catch((e) => String(e));
       }
     }
     const paneStatesEqual = await comparePaneStates(ctl, tabId);

@@ -6,6 +6,8 @@ type StorageLike = {
 
 type StorageEventLike = Event & { key?: string | null; storageArea?: unknown };
 
+type LockQuery = { held?: Array<{ name?: string }>; pending?: Array<{ name?: string }> };
+
 type IsolationScope = Record<string, unknown> & {
   addEventListener?: (type: string, listener: (ev: StorageEventLike) => void, capture: boolean) => void;
   removeEventListener?: (type: string, listener: (ev: StorageEventLike) => void, capture: boolean) => void;
@@ -14,33 +16,60 @@ type IsolationScope = Record<string, unknown> & {
 export function isolateFollowerStorageChannels(scope: IsolationScope, prefix: string, restoreKey: string): void {
   if (scope[restoreKey]) return;
   const undo: Array<() => void> = [];
-  const keepAndDefine = (key: string, descriptor: PropertyDescriptor) => {
-    const original = Object.getOwnPropertyDescriptor(scope, key);
+  const redefine = (owner: object, key: string, descriptor: PropertyDescriptor) => {
+    const original = Object.getOwnPropertyDescriptor(owner, key);
     undo.push(() => {
-      if (original) Object.defineProperty(scope, key, original);
-      else delete scope[key];
+      if (original) Object.defineProperty(owner, key, original);
+      else delete (owner as Record<string, unknown>)[key];
     });
-    Object.defineProperty(scope, key, { configurable: true, ...descriptor });
+    Object.defineProperty(owner, key, { configurable: true, ...descriptor });
+  };
+  const unprefixed = (name: string) => (name.startsWith(prefix) ? name.slice(prefix.length) : name);
+  const requireArgs = (args: unknown[], count: number, method: string) => {
+    if (args.length < count) throw new TypeError(`Failed to execute '${method}' on 'Storage': ${count} argument(s) required`);
   };
 
-  const NativeChannel = scope.BroadcastChannel as (new (name: string) => object) | undefined;
+  const NativeChannel = scope.BroadcastChannel as (new (...args: unknown[]) => object) | undefined;
   if (typeof NativeChannel === 'function') {
     const nativeName = Object.getOwnPropertyDescriptor(NativeChannel.prototype, 'name')?.get;
     class FollowerBroadcastChannel extends NativeChannel {
-      constructor(name: string) {
-        super(prefix + String(name));
+      constructor(...args: unknown[]) {
+        super(...(args.length === 0 ? [] : [prefix + String(args[0])]));
       }
     }
     if (nativeName) {
       Object.defineProperty(FollowerBroadcastChannel.prototype, 'name', {
         configurable: true,
         get(this: object) {
-          const name = String(nativeName.call(this));
-          return name.startsWith(prefix) ? name.slice(prefix.length) : name;
+          return unprefixed(String(nativeName.call(this)));
         },
       });
     }
-    keepAndDefine('BroadcastChannel', { value: FollowerBroadcastChannel, writable: true });
+    redefine(scope, 'BroadcastChannel', { value: FollowerBroadcastChannel, writable: true });
+  }
+
+  const NativeLockManager = scope.LockManager as { prototype: Record<string, unknown> } | undefined;
+  const nativeRequest = NativeLockManager?.prototype.request as ((...args: unknown[]) => unknown) | undefined;
+  const nativeQuery = NativeLockManager?.prototype.query as (() => Promise<LockQuery>) | undefined;
+  if (NativeLockManager && typeof nativeRequest === 'function') {
+    redefine(NativeLockManager.prototype, 'request', {
+      writable: true,
+      value: function request(this: unknown, ...args: unknown[]) {
+        if (args.length > 0) args[0] = prefix + String(args[0]);
+        return nativeRequest.apply(this, args);
+      },
+    });
+  }
+  if (NativeLockManager && typeof nativeQuery === 'function') {
+    const ownLocks = (locks: Array<{ name?: string }> = []) =>
+      locks.filter((l) => String(l.name).startsWith(prefix)).map((l) => ({ ...l, name: unprefixed(String(l.name)) }));
+    redefine(NativeLockManager.prototype, 'query', {
+      writable: true,
+      value: async function query(this: unknown) {
+        const snapshot = await nativeQuery.call(this);
+        return { held: ownLocks(snapshot.held), pending: ownLocks(snapshot.pending) };
+      },
+    });
   }
 
   let shared: StorageLike | null = null;
@@ -53,65 +82,78 @@ export function isolateFollowerStorageChannels(scope: IsolationScope, prefix: st
     const sharedStorage = shared;
     const written = new Map<string, string>();
     const removed = new Set<string>();
-    let clearedLocally = false;
+    const sharedKeys = (): string[] => {
+      const all: string[] = [];
+      for (let i = 0; i < sharedStorage.length; i += 1) {
+        const key = sharedStorage.key(i);
+        if (key !== null) all.push(key);
+      }
+      return all;
+    };
     const read = (key: string): string | null => {
       const own = written.get(key);
       if (own !== undefined) return own;
-      if (clearedLocally || removed.has(key)) return null;
-      return sharedStorage.getItem(key);
+      return removed.has(key) ? null : sharedStorage.getItem(key);
     };
     const keys = (): string[] => {
-      const all = new Set<string>();
-      if (!clearedLocally) {
-        for (let i = 0; i < sharedStorage.length; i += 1) {
-          const key = sharedStorage.key(i);
-          if (key !== null && !removed.has(key)) all.add(key);
-        }
-      }
+      const all = new Set(sharedKeys().filter((key) => !removed.has(key)));
       for (const key of written.keys()) all.add(key);
       return [...all];
     };
+    const write = (key: string, value: string) => {
+      written.set(key, value);
+      removed.delete(key);
+    };
+    const remove = (key: string) => {
+      written.delete(key);
+      removed.add(key);
+    };
     const api: Record<string, unknown> = {
-      getItem: (key: unknown) => read(String(key)),
-      setItem: (key: unknown, value: unknown) => {
-        written.set(String(key), String(value));
-        removed.delete(String(key));
+      getItem: (...args: unknown[]) => {
+        requireArgs(args, 1, 'getItem');
+        return read(String(args[0]));
       },
-      removeItem: (key: unknown) => {
-        written.delete(String(key));
-        removed.add(String(key));
+      setItem: (...args: unknown[]) => {
+        requireArgs(args, 2, 'setItem');
+        write(String(args[0]), String(args[1]));
+      },
+      removeItem: (...args: unknown[]) => {
+        requireArgs(args, 1, 'removeItem');
+        remove(String(args[0]));
       },
       clear: () => {
         written.clear();
-        removed.clear();
-        clearedLocally = true;
+        for (const key of sharedKeys()) removed.add(key);
       },
-      key: (index: unknown) => keys()[Number(index)] ?? null,
+      key: (...args: unknown[]) => {
+        requireArgs(args, 1, 'key');
+        return keys()[Number(args[0])] ?? null;
+      },
       get length() {
         return keys().length;
       },
     };
-    const overlay = new Proxy(Object.create(Object.getPrototypeOf(sharedStorage)) as object, {
+    const storagePrototype = Object.getPrototypeOf(sharedStorage) as Record<string, unknown>;
+    const overlay = new Proxy(Object.create(storagePrototype) as object, {
       get(target, prop) {
         if (typeof prop === 'symbol') return Reflect.get(target, prop);
-        if (prop in api) return api[prop];
+        if (Object.hasOwn(api, prop)) return api[prop];
+        if (prop in target) return Reflect.get(target, prop);
         return read(prop) ?? undefined;
       },
       set(target, prop, value) {
         if (typeof prop === 'symbol') return Reflect.set(target, prop, value);
-        written.set(prop, String(value));
-        removed.delete(prop);
+        write(prop, String(value));
         return true;
       },
       deleteProperty(target, prop) {
         if (typeof prop === 'symbol') return Reflect.deleteProperty(target, prop);
-        written.delete(prop);
-        removed.add(prop);
+        remove(prop);
         return true;
       },
       has(target, prop) {
         if (typeof prop === 'symbol') return Reflect.has(target, prop);
-        return prop in api || read(prop) !== null;
+        return Object.hasOwn(api, prop) || prop in target || read(prop) !== null;
       },
       ownKeys: () => keys(),
       getOwnPropertyDescriptor(target, prop) {
@@ -120,14 +162,23 @@ export function isolateFollowerStorageChannels(scope: IsolationScope, prefix: st
         return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
       },
     });
-    keepAndDefine('localStorage', { get: () => overlay });
+    for (const method of ['getItem', 'setItem', 'removeItem', 'clear', 'key']) {
+      const native = storagePrototype[method];
+      if (typeof native !== 'function') continue;
+      redefine(storagePrototype, method, {
+        writable: true,
+        value: function routedToOverlay(this: unknown, ...args: unknown[]) {
+          return this === overlay ? (api[method] as (...a: unknown[]) => unknown)(...args) : native.apply(this, args);
+        },
+      });
+    }
+    redefine(scope, 'localStorage', { get: () => overlay });
 
     const adoptLeaderWrite = (ev: StorageEventLike) => {
       if (ev.storageArea !== undefined && ev.storageArea !== sharedStorage) return;
       if (ev.key === null || ev.key === undefined) {
         written.clear();
         removed.clear();
-        clearedLocally = false;
       } else {
         written.delete(ev.key);
         removed.delete(ev.key);

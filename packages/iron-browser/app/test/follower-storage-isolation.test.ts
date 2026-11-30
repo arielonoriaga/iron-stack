@@ -25,21 +25,32 @@ class FakeStorage {
 }
 
 function fakeScope() {
-  const opened: string[] = [];
+  const opened: Array<string | undefined> = [];
   class FakeChannel {
-    readonly #name: string;
-    constructor(name: string) {
+    readonly #name: string | undefined;
+    constructor(name?: string) {
       this.#name = name;
       opened.push(name);
     }
-    get name(): string {
+    get name(): string | undefined {
       return this.#name;
     }
   }
   const shared = new FakeStorage();
+  const lockRequests: string[] = [];
+  class FakeLockManager {
+    request(name: string): Promise<string> {
+      lockRequests.push(name);
+      return Promise.resolve(name);
+    }
+    async query() {
+      return { held: [{ name: PREFIX + 'leader-election' }, { name: 'leader-election' }], pending: [{ name: 'other' }] };
+    }
+  }
   const listeners = new Map<string, Array<(ev: any) => void>>();
   const scope: Record<string, any> = {
     BroadcastChannel: FakeChannel,
+    LockManager: FakeLockManager,
     localStorage: shared,
     addEventListener: (type: string, fn: (ev: any) => void) => listeners.set(type, [...(listeners.get(type) ?? []), fn]),
     removeEventListener: (type: string, fn: (ev: any) => void) =>
@@ -51,13 +62,18 @@ function fakeScope() {
     for (const fn of listeners.get('storage') ?? []) fn(ev);
     return stopped;
   };
-  return { scope, shared, opened, FakeChannel, listeners, dispatchStorage };
+  return { scope, shared, opened, FakeChannel, FakeLockManager, lockRequests, listeners, dispatchStorage };
+}
+
+function isolatedScope() {
+  const env = fakeScope();
+  isolateFollowerStorageChannels(env.scope, PREFIX, RESTORE_KEY);
+  return env;
 }
 
 describe('follower storage and channel isolation', () => {
   test('follower broadcast channels live in their own namespace but keep their name', () => {
-    const env = fakeScope();
-    isolateFollowerStorageChannels(env.scope, PREFIX, RESTORE_KEY);
+    const env = isolatedScope();
     const channel = new env.scope.BroadcastChannel('guard');
     expect(env.opened).toEqual([PREFIX + 'guard']);
     expect(channel.name).toBe('guard');
@@ -88,8 +104,7 @@ describe('follower storage and channel isolation', () => {
   });
 
   test('a leader write reaches follower reads, and its storage event never reaches the page', () => {
-    const env = fakeScope();
-    isolateFollowerStorageChannels(env.scope, PREFIX, RESTORE_KEY);
+    const env = isolatedScope();
     const ls = env.scope.localStorage;
     ls.setItem('token', 'follower');
     env.shared.setItem('token', 'leader-refreshed');
@@ -101,9 +116,53 @@ describe('follower storage and channel isolation', () => {
     expect(ls.getItem('after-clear')).toBe('x');
   });
 
-  test('restore puts the native channel and storage back and stops intercepting events', () => {
+  test('after a follower clear, a later leader write is visible again', () => {
     const env = fakeScope();
+    env.shared.setItem('token', 'old');
     isolateFollowerStorageChannels(env.scope, PREFIX, RESTORE_KEY);
+    const ls = env.scope.localStorage;
+    ls.clear();
+    expect(ls.getItem('token')).toBeNull();
+    env.shared.setItem('fresh', 'leader');
+    expect(ls.getItem('fresh')).toBe('leader');
+    env.shared.setItem('token', 'new');
+    env.dispatchStorage('token');
+    expect(ls.getItem('token')).toBe('new');
+  });
+
+  test('the overlay behaves like a Storage for native method calls, prototype lookups and argument checks', () => {
+    const env = fakeScope();
+    env.shared.setItem('k', 'shared');
+    isolateFollowerStorageChannels(env.scope, PREFIX, RESTORE_KEY);
+    const ls = env.scope.localStorage;
+    FakeStorage.prototype.setItem.call(ls, 'k', 'mine');
+    expect(FakeStorage.prototype.getItem.call(ls, 'k')).toBe('mine');
+    expect(env.shared.getItem('k')).toBe('shared');
+    expect(ls.constructor).toBe(FakeStorage);
+    expect('constructor' in ls).toBe(true);
+    expect(() => ls.setItem('only-key')).toThrow(TypeError);
+    expect(() => ls.getItem()).toThrow(TypeError);
+  });
+
+  test('follower web locks live in their own namespace and only its own locks are reported', async () => {
+    const env = isolatedScope();
+    const locks = new env.FakeLockManager();
+    await locks.request('leader-election');
+    expect(env.lockRequests).toEqual([PREFIX + 'leader-election']);
+    expect(await locks.query()).toEqual({ held: [{ name: 'leader-election' }], pending: [] });
+    env.scope[RESTORE_KEY]();
+    await locks.request('leader-election');
+    expect(env.lockRequests.at(-1)).toBe('leader-election');
+  });
+
+  test('a channel opened without a name is passed through so the native constructor can reject it', () => {
+    const env = isolatedScope();
+    new env.scope.BroadcastChannel();
+    expect(env.opened).toEqual([undefined]);
+  });
+
+  test('restore puts the native channel and storage back and stops intercepting events', () => {
+    const env = isolatedScope();
     isolateFollowerStorageChannels(env.scope, PREFIX, RESTORE_KEY);
     expect(env.listeners.get('storage')?.length).toBe(1);
     env.scope[RESTORE_KEY]();
