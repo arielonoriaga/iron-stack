@@ -6,11 +6,18 @@
 
 <h1 align="center">The Iron Stack</h1>
 
-<h3 align="center">A trustable source of code — cleaning entropy from AI code.</h3>
+<h3 align="center">Local tools that make AI coding agents remember, test and verify their own work.</h3>
 
 <p align="center">
-Raw AI output enters noisy and brittle. Iron's local gates remember what was learned, test mobile and desktop side-by-side, catch defects before they ship, and feed every failure back to harden the system — delivering clean, verified MIT code with <b>zero cloud keys</b> and <b>zero lock-in</b>.
+AI coding agents forget what they learned last session, check one screen size, and ship bugs nobody caught. The Iron Stack plugs into the agent you already use and closes those gaps on your machine — <b>no cloud keys</b>, <b>no telemetry</b>, <b>no lock-in</b>.
 </p>
+
+- **Memory that persists** — a local SQLite search hub keeps decisions, fixes and lessons across sessions and projects.
+- **Mobile and desktop at once** — iron-browser drives phone and desktop Chromium panes side by side, with 26 MCP tools.
+- **Performance you can see** — WebGL, CPU and heap profiling the agent reads directly.
+- **Review before it ships** — 10 `iron-*` skills and 7 subagents implement, adversarially review and verify changes.
+- **A terminal for agent fleets** — iron-term runs many agents natively and sleeps idle ones at 0 MB.
+- **Works with your agent** — Claude Code, Codex, OpenCode, Cursor and Antigravity over standard MCP. MIT licensed.
 
 <p align="center">
   <a href="https://iron.huggian.com"><img src="https://img.shields.io/badge/web-iron.huggian.com-17110D.svg?labelColor=17110D&color=E8622C" alt="Website: iron.huggian.com" /></a>
