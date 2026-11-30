@@ -324,6 +324,8 @@ function inPageNavigationScript(url: string): string {
   })()`;
 }
 
+function ignoreTransientError(_error: unknown): void {}
+
 const SPA_MEMORY_AUTH_RELOAD = {
   sessionStorageWriteWindowMs: 1500,
   delegatedRouterSettleMs: 400,
@@ -1734,6 +1736,24 @@ export class TabManager implements MirrorViewportLookup {
     return view;
   }
 
+  private dualTabHiddenFromWindow(tab: ManagedTab): boolean {
+    return tab.mode === DUAL_VIEW && (this.getActiveTab()?.id !== tab.id || tab.sleeping);
+  }
+
+  private hiddenSingleTabMetrics(
+    bounds: { readonly width: number; readonly height: number },
+    tab: ManagedTab,
+  ): { width: number; height: number; dpr: number } {
+    const laidOut = bounds.width > 0 && bounds.height > 0;
+    return laidOut
+      ? { width: bounds.width, height: bounds.height, dpr: this.getHostScaleFactor() }
+      : { width: tab.landscapeSize.width, height: tab.landscapeSize.height, dpr: tab.landscapeSize.dpr };
+  }
+
+  private syncUserZoomWithoutFitScale(wc: WebContents, tab: ManagedTab): void {
+    wc.setZoomFactor(tab.zoomFactor);
+  }
+
   private applyViewportEmulation(tab: ManagedTab, role: ViewportRole): Promise<void> {
     const view = role === 'portrait' ? tab.portraitView : tab.landscapeView;
     if (!view || view.webContents.isDestroyed()) return Promise.resolve();
@@ -1746,6 +1766,10 @@ export class TabManager implements MirrorViewportLookup {
         if (wc.isDestroyed() || this.disposed) return;
         const attached = await this.debuggerCoordinator.ensureAttached(wc);
         if (!attached || wc.isDestroyed() || this.disposed) return;
+        if (this.dualTabHiddenFromWindow(tab)) {
+          await this.slowDeviceEmulation.syncViewport(tab.id, role, wc);
+          return;
+        }
 
         const size = role === 'portrait' ? tab.portraitSize : tab.landscapeSize;
         const isPortrait = role === 'portrait';
@@ -1784,7 +1808,7 @@ export class TabManager implements MirrorViewportLookup {
                   this.getHostScaleFactor(),
                   this.ecoMode && !slowState.active,
                 );
-                wc.setZoomFactor(tab.zoomFactor);
+                this.syncUserZoomWithoutFitScale(wc, tab);
                 await this.debuggerCoordinator.sendCommand(wc, 'Emulation.setDeviceMetricsOverride', {
                   width: size.width,
                   height: size.height,
@@ -1795,10 +1819,8 @@ export class TabManager implements MirrorViewportLookup {
                   screenHeight: size.height,
                 });
               } else if (tab.mode === 'dual') {
-                // Keep zoomFactor synced to tab.zoomFactor (default 1) so Chromium never divides
-                // CSS innerWidth/dpr by an unintended fit scale, while preserving user zoom.
                 tab.landscapeScale = 1;
-                wc.setZoomFactor(tab.zoomFactor);
+                this.syncUserZoomWithoutFitScale(wc, tab);
                 await this.debuggerCoordinator.sendCommand(wc, 'Emulation.setDeviceMetricsOverride', {
                   width: size.width,
                   height: size.height,
@@ -1825,7 +1847,7 @@ export class TabManager implements MirrorViewportLookup {
                   this.ecoMode && !slowState.active,
                 );
                 tab.landscapeScale = singleScale;
-                wc.setZoomFactor(tab.zoomFactor);
+                this.syncUserZoomWithoutFitScale(wc, tab);
                 await this.debuggerCoordinator.sendCommand(wc, 'Emulation.setDeviceMetricsOverride', {
                   width: singlePreset.width,
                   height: singlePreset.height,
@@ -1838,14 +1860,9 @@ export class TabManager implements MirrorViewportLookup {
               } else {
                 const isTabActive = this.getActiveTab()?.id === tab.id && !tab.sleeping;
                 tab.landscapeScale = 1;
-                wc.setZoomFactor(tab.zoomFactor);
+                this.syncUserZoomWithoutFitScale(wc, tab);
                 if (!isTabActive && !tab.sleeping) {
-                  const width = bounds.width > 0 ? bounds.width : tab.landscapeSize.width;
-                  const height = bounds.height > 0 ? bounds.height : tab.landscapeSize.height;
-                  const dpr =
-                    bounds.width > 0 && bounds.height > 0
-                      ? this.getHostScaleFactor()
-                      : tab.landscapeSize.dpr;
+                  const { width, height, dpr } = this.hiddenSingleTabMetrics(bounds, tab);
                   await this.debuggerCoordinator.sendCommand(
                     wc,
                     'Emulation.setDeviceMetricsOverride',
@@ -1873,8 +1890,8 @@ export class TabManager implements MirrorViewportLookup {
               emuTimer = setTimeout(resolve, 1200);
             }),
           ]);
-        } catch {
-          // Ignore transient emulation errors during page transitions.
+        } catch (pageTransitionEmulationError) {
+          ignoreTransientError(pageTransitionEmulationError);
         } finally {
           if (emuTimer) clearTimeout(emuTimer);
         }
