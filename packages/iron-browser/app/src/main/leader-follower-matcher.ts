@@ -6,6 +6,12 @@ export interface SlotClock {
   cancel(timer: SlotTimer): void;
 }
 
+export const SYSTEM_SLOT_CLOCK: SlotClock = {
+  now: () => Date.now(),
+  schedule: (fn, ms) => setTimeout(fn, ms),
+  cancel: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+};
+
 export const DEFAULT_STRUCTURAL_GRACE_MS = 1000;
 
 export const PANE_SIDE = { leader: 'leader', follower: 'follower' } as const;

@@ -254,6 +254,15 @@ function keypadPage(id: string): string {
   );
 }
 
+function wsPage(o: Origins, id: string, onClick: string, extra = '', openDelayExpr = 'false'): string {
+  return clickPage(onClick,
+    "const go=()=>{window.__ws=new WebSocket('" + o.wsA + '/ws/' + id + "');window.__ws.onopen=()=>{window.__ready=true;" + extra + '};};' +
+      'if(' + openDelayExpr + '){setTimeout(go,1500);}else{go();}');
+}
+
+const WS_HEARTBEAT = "let beat=0;setTimeout(()=>{const t=setInterval(()=>{beat++;window.__fired++;window.__ws.send('hb-'+beat);if(beat>=5)clearInterval(t);},2000);},(" +
+  PORTRAIT + ')?3000:0);';
+
 const followerOnlyPage = (id: string) =>
   clickPage('if(' + PORTRAIT + '){' + postJson('/api/' + id, "{only:'portrait'}") + '}');
 
@@ -298,6 +307,17 @@ SCENARIOS.push(
   { id: 'p4device', row: 'P4b', title: 'leader fail-open: fetch POST with viewport-specific field (deviceType)', expectedHits: 1, gesture: true, settleMs: 10000,
     suite: 'p2', expectedDivergences: 0, dedup: { mode: 'leader', follower_policy: 'fail-open' },
     page: () => clickPage(postJson('/api/p4device', "{a:1,deviceType:matchMedia('(orientation: portrait)').matches?'mobile':'desktop'}")) },
+  { id: 'p5wsown', row: 'P5a', title: 'leader: follower opens the WebSocket 1.5 s before the leader, one frame on click', expectedHits: 1,
+    gesture: true, settleMs: 3000, suite: 'p2', expectedDivergences: 0,
+    page: (o) => wsPage(o, 'p5wsown', "window.__ws.send('click-1')", '', '!' + PORTRAIT) },
+  { id: 'p5wshb', row: 'P5a', title: 'leader: WebSocket heartbeat every 2 s x5, follower timer 3 s late', expectedHits: 5, gesture: false,
+    settleMs: 19000, suite: 'p2', expectedDivergences: 0, page: (o) => wsPage(o, 'p5wshb', '', WS_HEARTBEAT) },
+  { id: 'p5wsfoc', row: 'P5b', title: 'leader: follower-only WebSocket frame, fail-closed', expectedHits: 0, gesture: true, settleMs: 10000,
+    suite: 'p2', expectedDivergences: 1, dedup: { mode: 'leader', follower_policy: 'fail-closed' },
+    page: (o) => wsPage(o, 'p5wsfoc', 'if(' + PORTRAIT + "){window.__ws.send('only-portrait');}") },
+  { id: 'p5wsfoo', row: 'P5b', title: 'leader: follower-only WebSocket frame, fail-open', expectedHits: 1, gesture: true, settleMs: 10000,
+    suite: 'p2', expectedDivergences: 1, dedup: { mode: 'leader', follower_policy: 'fail-open' },
+    page: (o) => wsPage(o, 'p5wsfoo', 'if(' + PORTRAIT + "){window.__ws.send('only-portrait');}") },
   { id: 'p3iso', row: 'P3b', title: 'leader: isolated-session dual tab, fetch POST on one click', expectedHits: 1, gesture: true, settleMs: 3000,
     suite: 'p2', session: 'isolated', expectedDivergences: 0, page: () => clickPage(postJson('/api/p3iso', '{a:1}')) },
 );
@@ -507,8 +527,9 @@ async function scenarioDivergences(ctl: ControlSocketClientApi, tabId: string, i
       limit: 200,
     })
     .catch(() => ({ events: [] }));
+  const digests = ['/api/' + id, '/ws/' + id].map(divergencePathDigest);
   return (events.events ?? [])
-    .filter((e) => e.kind === DIVERGENCE_EVENT_KIND && e.summary.includes(divergencePathDigest('/api/' + id)))
+    .filter((e) => e.kind === DIVERGENCE_EVENT_KIND && digests.some((digest) => e.summary.includes(digest)))
     .map((e) => ({ viewport: e.viewport, summary: e.summary, detail: e.detail }));
 }
 

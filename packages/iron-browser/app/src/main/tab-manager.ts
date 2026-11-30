@@ -116,6 +116,7 @@ import { DebuggerCoordinator } from './debugger-coordinator';
 import { HeapProfilerManager, type HeapAction } from './heap-profiler';
 import { MirrorRelay, type MirrorViewportLookup } from './mirror-relay';
 import { resolveCrossOriginFrameTarget, type FrameInputTarget } from './oopif-input-target';
+import { PANE_EFFECT_SIDE, paneEffectAllowed } from './pane-effect-claim';
 import {
   FOLLOWER_POLICY,
   INFLIGHT_WAIT_TIMEOUT_MS,
@@ -123,6 +124,7 @@ import {
   RequestDedupMiddleware,
   type DedupViewportContext,
   type DivergenceReport,
+  type LeaderReplication,
 } from './request-dedup';
 import { EffectLedger } from './effect-ledger';
 import { DEDUP_MODE } from '../shared/types';
@@ -471,6 +473,7 @@ export class TabManager implements MirrorViewportLookup {
       (wcId) => this.resolveWsMuxContext(wcId),
       {
         eventBus: this.tabEventBus,
+        onFollowerDivergence: (report) => this.publishFollowerDivergence(report),
         onDedupIncrement: (wcId, countDelta) => {
           const hit = this.findTabAndRoleByWcId(wcId);
           if (!hit) return;
@@ -746,14 +749,7 @@ export class TabManager implements MirrorViewportLookup {
       const filename = typeof item.getFilename === 'function' ? item.getFilename() : 'download';
 
       if (this.isTabDedupActive(hit.tab)) {
-        const claim = this.tabEventBus.claimEffect(
-          hit.tab.id,
-          hit.role,
-          'download',
-          `${rawUrl}|${filename}`,
-          NAV_MIRROR_SUPPRESS_MS,
-        );
-        if (!claim.allowed) {
+        if (!this.claimPaneEffect(hit.tab, hit.role, 'download', `${rawUrl}|${filename}`)) {
           event.preventDefault();
           hit.tab.dedupCount += 1;
           this.emitState(false);
@@ -769,28 +765,7 @@ export class TabManager implements MirrorViewportLookup {
         });
       }
 
-      let reservedPath: string | null = null;
-      if (typeof item.setSavePath === 'function') {
-        try {
-          const envDir = process.env.IRON_BROWSER_DOWNLOAD_DIR?.trim();
-          const isWinVisible =
-            typeof this.win.isVisible === 'function' ? this.win.isVisible() : true;
-          const targetDir =
-            envDir ||
-            (!isWinVisible
-              ? path.join(app.getPath('userData'), 'downloads')
-              : app.getPath('downloads'));
-          if (targetDir) {
-            const safePath = reserveSafeDownloadPath(targetDir, filename);
-            if (safePath) {
-              reservedPath = safePath;
-              item.setSavePath(safePath);
-            }
-          }
-        } catch {
-          // Ignore path lookup errors in mocked unit test environments.
-        }
-      }
+      const reservedPath = typeof item.setSavePath === 'function' ? this.reserveDownloadSavePath(item, filename) : null;
 
       const dlId = `dl-${this.nextDownloadSeq++}`;
       const emitDownloadEvent = (payload: DownloadProgressInfo) => {
@@ -898,14 +873,7 @@ export class TabManager implements MirrorViewportLookup {
         if (safeUrl.startsWith('http://') || safeUrl.startsWith('https://')) {
           const parentTab = this.getTab(tabId);
           if (parentTab && this.isTabDedupActive(parentTab)) {
-            const claim = this.tabEventBus.claimEffect(
-              tabId,
-              role,
-              'popup',
-              safeUrl,
-              NAV_MIRROR_SUPPRESS_MS,
-            );
-            if (!claim.allowed) {
+            if (!this.claimPaneEffect(parentTab, role, 'popup', safeUrl)) {
               parentTab.dedupCount += 1;
               this.emitState(false);
               return { action: 'deny' };
@@ -1865,16 +1833,40 @@ export class TabManager implements MirrorViewportLookup {
       active: this.isTabDedupActive(hit.tab),
       pairedWc: hit.pairedWc,
       getOrigin: (wc) => this.getOrigin(wc),
-      ...(replication.mode === DEDUP_MODE.leader
-        ? {
-            leaderReplication: {
-              role: hit.role === EFFECT_LEADER_PANE ? REPLICATION_ROLE.leader : REPLICATION_ROLE.follower,
-              followerPolicy: replication.followerPolicy,
-              followerDeadlineMs: replication.followerDeadlineMs,
-            },
-          }
-        : {}),
+      ...(replication.mode === DEDUP_MODE.leader ? { leaderReplication: this.leaderReplicationFor(hit.tab, hit.role) } : {}),
     };
+  }
+
+  private reserveDownloadSavePath(item: Electron.DownloadItem, filename: string): string | null {
+    let reservedPath: string | null = null;
+    try {
+      const envDir = process.env.IRON_BROWSER_DOWNLOAD_DIR?.trim();
+      const isWinVisible = typeof this.win.isVisible === 'function' ? this.win.isVisible() : true;
+      const targetDir =
+        envDir || (!isWinVisible ? path.join(app.getPath('userData'), 'downloads') : app.getPath('downloads'));
+      if (!targetDir) return null;
+      const safePath = reserveSafeDownloadPath(targetDir, filename);
+      if (!safePath) return null;
+      reservedPath = safePath;
+      item.setSavePath(safePath);
+      return reservedPath;
+    } catch {
+      return reservedPath;
+    }
+  }
+
+  private leaderReplicationFor(tab: ManagedTab, role: ViewportRole): LeaderReplication {
+    return {
+      role: role === EFFECT_LEADER_PANE ? REPLICATION_ROLE.leader : REPLICATION_ROLE.follower,
+      followerPolicy: tab.dedupReplication.followerPolicy,
+      followerDeadlineMs: tab.dedupReplication.followerDeadlineMs,
+    };
+  }
+
+  private claimPaneEffect(tab: ManagedTab, role: ViewportRole, effect: 'download' | 'popup', key: string): boolean {
+    const claim = this.tabEventBus.claimEffect(tab.id, role, effect, key, NAV_MIRROR_SUPPRESS_MS);
+    const side = role === EFFECT_LEADER_PANE ? PANE_EFFECT_SIDE.leader : PANE_EFFECT_SIDE.follower;
+    return paneEffectAllowed(tab.dedupReplication, side, claim.allowed);
   }
 
   private publishFollowerDivergence(report: DivergenceReport): void {
@@ -1912,6 +1904,7 @@ export class TabManager implements MirrorViewportLookup {
       wc: hit.wc,
       pairedWc: hit.pairedWc,
       getOrigin: (wc) => this.getOrigin(wc as WebContents),
+      ...(hit.tab.dedupReplication.mode === DEDUP_MODE.leader ? { replication: this.leaderReplicationFor(hit.tab, hit.role) } : {}),
     };
   }
 

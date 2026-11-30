@@ -33,6 +33,7 @@ import {
 } from './debugger-coordinator';
 import {
   LeaderFollowerMatcher,
+  SYSTEM_SLOT_CLOCK,
   type SlotClock,
   type SlotTimer,
   type UnclaimedFlight,
@@ -254,12 +255,6 @@ export interface DedupViewportContext<T extends DebuggerTarget = WebContents> {
 }
 
 export type { SlotClock, SlotTimer };
-
-const SYSTEM_SLOT_CLOCK: SlotClock = {
-  now: () => Date.now(),
-  schedule: (fn, ms) => setTimeout(fn, ms),
-  cancel: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
-};
 
 export interface RequestDedupOptions<T extends DebuggerTarget = WebContents> {
   resolveViewportContext: (wcId: number) => DedupViewportContext<T> | null;

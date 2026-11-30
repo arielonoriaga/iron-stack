@@ -24,6 +24,9 @@ import {
   type MuxToMainMessage,
 } from '../shared/ws-sse-mux-core';
 import type { DebuggerParticipantHooks, DebuggerTarget } from './debugger-coordinator';
+import { SYSTEM_SLOT_CLOCK, UNMATCHED_REASON, type SlotClock, type UnmatchedReason } from './leader-follower-matcher';
+import { FOLLOWER_POLICY, REPLICATION_ROLE, type DivergenceReport, type LeaderReplication } from './request-dedup';
+import { FollowerOpenParking, WS_FRAME_VERDICT, WsLeaderFrameGate } from './ws-leader-gate';
 import { buildClusterSiblingChannelKey, parseSfsBinaryPacket } from './sfs-binary-codec';
 import type { TabEventBus } from './tab-event-bus';
 
@@ -57,6 +60,7 @@ export interface WsMuxViewportContext {
   wc: MuxWebContents;
   pairedWc: MuxWebContents | null;
   getOrigin: (wc: MuxWebContents) => string | null;
+  replication?: LeaderReplication;
 }
 
 export interface IpcLike {
@@ -79,7 +83,9 @@ export interface WsSseMuxOptions {
   maxTotalBufferBytes?: number;
   ipc?: IpcLike;
   onDedupIncrement?: (wcId: number, countDelta: number) => void;
+  onFollowerDivergence?: (report: DivergenceReport) => void;
   eventBus?: TabEventBus;
+  clock?: SlotClock;
 }
 
 export interface WsSseMuxStats {
@@ -165,6 +171,9 @@ const PARTICIPANT_ID = 'ws-sse-mux';
 const DEDUP_ENTRY_OVERHEAD_BYTES = 128;
 const DEFAULT_SFS_SESSION_TTL_MS = 60_000;
 const MAX_SFS_RECENT_INIT_FRAMES = 6;
+const NO_LEADER_SOCKET_CLOSE_REASON = 'mux-leader-socket-missing';
+const WS_DIVERGENCE_METHOD = 'WS';
+const MUX_MESSAGE = { grant: 'mux-grant' } as const;
 
 function makeSocketKey(wcId: number, clientSocketId: string): string {
   return `${wcId}:${clientSocketId}`;
@@ -186,6 +195,14 @@ function toUint8Array(data: unknown): Uint8Array | null {
   return view;
 }
 
+function sendIgnoringRendererClosedMidDispatch(wc: MuxWebContents, msg: MainToMuxMessage): void {
+  try {
+    wc.send(WS_SSE_MUX_IPC_CHANNELS.TO_RENDERER, msg);
+  } catch {
+    return;
+  }
+}
+
 function byteSizeOfData(data: string | Uint8Array): number {
   if (typeof data === 'string') {
     return Buffer.byteLength(data, 'utf8');
@@ -205,6 +222,10 @@ export class WsSseMux {
   private readonly ipc: IpcLike;
   private readonly onDedupIncrement?: (wcId: number, countDelta: number) => void;
   private readonly eventBus?: TabEventBus;
+  private readonly onFollowerDivergence?: (report: DivergenceReport) => void;
+  private readonly clock: SlotClock;
+  private readonly frameGate: WsLeaderFrameGate;
+  private readonly followerOpens: FollowerOpenParking;
   private readonly shimScript: string;
 
   private readonly wcStates = new Map<number, ViewportScriptState>();
@@ -237,6 +258,10 @@ export class WsSseMux {
     this.ipc = opts.ipc ?? ipcMain;
     this.onDedupIncrement = opts.onDedupIncrement;
     this.eventBus = opts.eventBus;
+    this.onFollowerDivergence = opts.onFollowerDivergence;
+    this.clock = opts.clock ?? SYSTEM_SLOT_CLOCK;
+    this.frameGate = new WsLeaderFrameGate(this.clock);
+    this.followerOpens = new FollowerOpenParking(this.clock);
     this.shimScript = buildWsSseMuxShimScript();
 
     this.ipcListener = (ev, raw) => {
@@ -455,6 +480,7 @@ export class WsSseMux {
   }
 
   handleViewportTeardown(wcId: number, reason = WS_OWNER_TEARDOWN_CLOSE_REASON): void {
+    this.followerOpens.drop((target) => target.wcId === wcId);
     const channelIds = this.channelsByWcId.get(wcId);
     if (!channelIds || channelIds.size === 0) return;
 
@@ -472,6 +498,7 @@ export class WsSseMux {
   }
 
   clearTab(tabId: string): void {
+    this.followerOpens.drop((target) => target.tabId === tabId);
     const toClear: MuxChannel[] = [];
     for (const ch of this.channelsById.values()) {
       if (ch.tabId === tabId) {
@@ -497,6 +524,7 @@ export class WsSseMux {
       remove(WS_SSE_MUX_IPC_CHANNELS.TO_MAIN, this.ipcListener);
     }
 
+    this.followerOpens.drop(() => true);
     for (const channel of Array.from(this.channelsById.values())) {
       this.destroyChannelState(channel);
     }
@@ -524,12 +552,9 @@ export class WsSseMux {
   }
 
   private safeSendToRenderer(wc: MuxWebContents, msg: MainToMuxMessage): void {
+    if (msg.type === MUX_MESSAGE.grant) this.followerOpens.settled(makeSocketKey(wc.id, msg.clientSocketId));
     if (this.disposed || wc.isDestroyed()) return;
-    try {
-      wc.send(WS_SSE_MUX_IPC_CHANNELS.TO_RENDERER, msg);
-    } catch {
-      // Ignore send errors if WebContents closed mid-dispatch.
-    }
+    sendIgnoringRendererClosedMidDispatch(wc, msg);
   }
 
   private trackWcChannel(wcId: number, channelId: string): void {
@@ -682,6 +707,7 @@ export class WsSseMux {
   }
 
   private destroyChannelState(channel: MuxChannel): void {
+    this.frameGate.releaseChannel(channel.channelId);
     if (channel.handshakeTimer) {
       clearTimeout(channel.handshakeTimer);
       channel.handshakeTimer = null;
@@ -747,6 +773,7 @@ export class WsSseMux {
   }
 
   private teardownChannelsForInactiveViewport(wcId: number, reason: string): void {
+    this.followerOpens.drop((target) => target.wcId === wcId);
     const channelIds = this.channelsByWcId.get(wcId);
     if (!channelIds || channelIds.size === 0) return;
 
@@ -1041,6 +1068,7 @@ export class WsSseMux {
         role: 'bypass',
       });
     };
+    const followerWaitedForLeader = this.followerOpens.consumeAllowedWithoutLeader(makeSocketKey(ctx.wc.id, clientSocketId));
 
     if (!ctx.active || typeof rawUrl !== 'string') {
       bypass();
@@ -1111,12 +1139,10 @@ export class WsSseMux {
       (existing.owner.wcId === ctx.wc.id ||
         Array.from(existing.followers.values()).some((f) => f.wcId === ctx.wc.id));
     if (existing && sameWcAlreadyAttached) {
-      // Extra concurrent socket to the same URL from the same viewport bypasses mux so closing one never kills the other.
       bypass();
       return;
     }
 
-    // If no exact URL channel matched, check if the paired viewport already has an OPEN sibling cluster shard.
     if (!existing && clusterKey !== null) {
       const siblingIds = this.channelsByClusterKey.get(clusterKey);
       if (siblingIds) {
@@ -1190,15 +1216,17 @@ export class WsSseMux {
       return;
     }
 
-    if (this.countChannelsForTab(ctx.tabId) >= this.maxChannelsPerTab) {
-      this.safeSendToRenderer(ctx.wc, {
-        type: 'mux-grant',
-        clientSocketId,
-        kind,
-        role: 'reject',
-        code: WS_REJECT_CAP_CLOSE_CODE,
-        reason: WS_REJECT_CAP_CLOSE_REASON,
+    if (ctx.replication?.role === REPLICATION_ROLE.follower && !followerWaitedForLeader) {
+      this.parkFollowerOpen(ctx, ctx.replication, { sockKey, channelKey, clusterKey, kind, clientSocketId, normalizedUrl }, () => {
+        const fresh = this.resolveViewportContext(ctx.wc.id);
+        if (!fresh || fresh.wc.isDestroyed()) return;
+        this.handleOpen(fresh, initiatorOrigin, kind, clientSocketId, rawUrl, rawProtocols, rawWithCredentials);
       });
+      return;
+    }
+
+    if (this.countChannelsForTab(ctx.tabId) >= this.maxChannelsPerTab) {
+      this.sendRejectGrant(ctx.wc, clientSocketId, kind, WS_REJECT_CAP_CLOSE_REASON);
       return;
     }
 
@@ -1259,6 +1287,26 @@ export class WsSseMux {
       kind,
       role: 'owner',
     });
+    this.followerOpens.resumeFor(channel.tabId, channel.channelKey, null);
+  }
+
+  private parkFollowerOpen(
+    ctx: WsMuxViewportContext,
+    replication: LeaderReplication,
+    open: { sockKey: string; channelKey: string; clusterKey: string | null; kind: MuxChannelKind; clientSocketId: string; normalizedUrl: string },
+    retry: () => void,
+  ): void {
+    const target = { tabId: ctx.tabId, wcId: ctx.wc.id, channelKey: open.channelKey, clusterKey: open.clusterKey };
+    this.followerOpens.park(open.sockKey, target, replication.followerDeadlineMs, retry, () => {
+      this.reportFollowerDivergence(ctx, replication, UNMATCHED_REASON.noLeaderFlightByDeadline, 0, open.normalizedUrl);
+      if (replication.followerPolicy === FOLLOWER_POLICY.failOpen) {
+        this.followerOpens.allowWithoutLeaderOnce(open.sockKey, target);
+        retry();
+        return;
+      }
+      if (ctx.wc.isDestroyed()) return;
+      this.sendRejectGrant(ctx.wc, open.clientSocketId, open.kind, NO_LEADER_SOCKET_CLOSE_REASON);
+    });
   }
 
   private getOwnedChannel(
@@ -1289,8 +1337,6 @@ export class WsSseMux {
 
     const now = this.now();
 
-    // If a paired viewport is still stuck in `connecting` on a sibling cluster shard (e.g. dead/504 node),
-    // promote that slow owner onto this live open channel transparently.
     if (channel.clusterKey !== null) {
       const siblingIds = Array.from(this.channelsByClusterKey.get(channel.clusterKey) ?? []);
       for (const sibId of siblingIds) {
@@ -1385,6 +1431,7 @@ export class WsSseMux {
       follower.handshakeFlushed = true;
       this.flushHandshakeBufferToFollower(channel, fCtx.wc, follower.clientSocketId, now);
     }
+    this.followerOpens.resumeFor(channel.tabId, channel.channelKey, channel.clusterKey);
   }
 
   private handleUpstreamSseOpen(
@@ -1454,8 +1501,6 @@ export class WsSseMux {
       this.markChannelAsSfs(channel);
       channel.sfsSessionUpdatedAt = now;
 
-      // SFS2X System Handshake (c=0, a=0) and Login (c=0, a=1) are strictly once-per-socket:
-      // only the channel owner sends them upstream; followers synchronize against the owner's session.
       if (parsedSfs.controller === 0 && parsedSfs.action === 0) {
         if (lookup.role === 'follower') {
           this.onDedupIncrement?.(ctx.wc.id, 1);
@@ -1534,7 +1579,11 @@ export class WsSseMux {
 
     const payloadHash = createHash('sha256').update(canonical, 'utf8').digest('hex');
 
-    // Symmetric cross-viewport consume-once match within 1500ms window.
+    if (ctx.replication) {
+      this.replicateOutboundFrame(ctx, ctx.replication, channel, payloadHash, binaryFlag, normalizedPayload);
+      return;
+    }
+
     for (let i = 0; i < this.outboundDedup.length; i += 1) {
       const entry = this.outboundDedup[i];
       if (
@@ -1570,17 +1619,69 @@ export class WsSseMux {
       this.totalBufferedBytes += DEDUP_ENTRY_OVERHEAD_BYTES;
     }
 
+    this.sendUpstreamViaOwner(channel, ctx.wc.id, binaryFlag, normalizedPayload);
+  }
+
+  private replicateOutboundFrame(
+    ctx: WsMuxViewportContext,
+    replication: LeaderReplication,
+    channel: MuxChannel,
+    frameKey: string,
+    isBinary: boolean,
+    payload: string | Uint8Array,
+  ): void {
+    if (replication.role === REPLICATION_ROLE.leader) {
+      this.frameGate.recordLeaderFrame(channel.channelId, frameKey, replication);
+      this.sendUpstreamViaOwner(channel, ctx.wc.id, isBinary, payload);
+      return;
+    }
+    void this.frameGate.decideFollowerFrame(channel.channelId, frameKey, replication).then((decision) => {
+      if (this.disposed || this.channelsById.get(channel.channelId) !== channel) return;
+      if (decision.verdict === WS_FRAME_VERDICT.satisfied) {
+        this.onDedupIncrement?.(ctx.wc.id, 1);
+        this.eventBus?.publish({
+          tabId: ctx.tabId,
+          viewport: ctx.role,
+          domain: 'ws_mux',
+          kind: 'outbound_dedup',
+          summary: `follower WS frame satisfied by the leader (${channel.normalizedUrl})`,
+          tsMs: this.now(),
+        });
+        return;
+      }
+      this.reportFollowerDivergence(ctx, replication, decision.reason, decision.ordinal, channel.normalizedUrl);
+      if (decision.verdict === WS_FRAME_VERDICT.send) {
+        this.sendUpstreamViaOwner(channel, ctx.wc.id, isBinary, payload);
+      }
+    });
+  }
+
+  private reportFollowerDivergence(
+    ctx: WsMuxViewportContext,
+    replication: LeaderReplication,
+    reason: UnmatchedReason,
+    ordinal: number,
+    url: string,
+  ): void {
+    this.onFollowerDivergence?.({ tabId: ctx.tabId, wcId: ctx.wc.id, reason, policy: replication.followerPolicy, ordinal, method: WS_DIVERGENCE_METHOD, url });
+  }
+
+  private sendRejectGrant(wc: MuxWebContents, clientSocketId: string, kind: MuxChannelKind, reason: string): void {
+    this.safeSendToRenderer(wc, { type: 'mux-grant', clientSocketId, kind, role: 'reject', code: WS_REJECT_CAP_CLOSE_CODE, reason });
+  }
+
+  private sendUpstreamViaOwner(channel: MuxChannel, senderWcId: number, isBinary: boolean, payload: string | Uint8Array): void {
     const ownerCtx = this.resolveViewportContext(channel.owner.wcId);
     if (!ownerCtx || ownerCtx.wc.isDestroyed()) return;
-    if (!ownerCtx.active && ctx.wc.id !== channel.owner.wcId) return;
+    if (!ownerCtx.active && senderWcId !== channel.owner.wcId) return;
     const ownerOrigin = this.resolveAuthoritativeOrigin(ownerCtx);
     if (!ownerOrigin || ownerOrigin !== channel.initiatorOrigin) return;
 
     this.safeSendToRenderer(ownerCtx.wc, {
       type: 'mux-ws-send-upstream',
       clientSocketId: channel.owner.clientSocketId,
-      isBinary: binaryFlag,
-      data: normalizedPayload,
+      isBinary,
+      data: payload,
     });
   }
 
@@ -1738,6 +1839,7 @@ export class WsSseMux {
     clientSocketId: string,
   ): void {
     const sockKey = makeSocketKey(ctx.wc.id, clientSocketId);
+    this.followerOpens.forget(sockKey);
     const lookup = this.socketLookup.get(sockKey);
     if (!lookup) return;
     const channel = this.channelsById.get(lookup.channelId);
@@ -1760,6 +1862,7 @@ export class WsSseMux {
     clientSocketId: string,
   ): void {
     const sockKey = makeSocketKey(ctx.wc.id, clientSocketId);
+    this.followerOpens.forget(sockKey);
     const lookup = this.socketLookup.get(sockKey);
     if (!lookup) return;
     const channel = this.channelsById.get(lookup.channelId);
