@@ -326,6 +326,8 @@ function inPageNavigationScript(url: string): string {
 
 function ignoreTransientError(_error: unknown): void {}
 
+const EMULATED_PANE_FRAME_RESUME_MS = 50;
+
 const SPA_MEMORY_AUTH_RELOAD = {
   sessionStorageWriteWindowMs: 1500,
   delegatedRouterSettleMs: 400,
@@ -4070,6 +4072,29 @@ export class TabManager implements MirrorViewportLookup {
     };
   }
 
+  private lastShownTabId: string | null = null;
+
+  private resumePaneFramesAfterTabShown(tab: ManagedTab): void {
+    const panes = [
+      ['landscape', tab.landscapeView],
+      ['portrait', tab.portraitView],
+    ] as const;
+    for (const [role, view] of panes) {
+      if (!view || view.webContents.isDestroyed()) continue;
+      const shownBounds = view.getBounds();
+      if (shownBounds.width <= 1) continue;
+      const nudged = { ...shownBounds, width: shownBounds.width - 1 };
+      view.setBounds(nudged);
+      setTimeout(() => {
+        if (view.webContents.isDestroyed() || this.disposed) return;
+        const current = view.getBounds();
+        const untouchedSinceNudge = current.width === nudged.width && current.height === nudged.height && current.x === nudged.x;
+        if (untouchedSinceNudge) view.setBounds(shownBounds);
+        void this.applyViewportEmulation(tab, role);
+      }, EMULATED_PANE_FRAME_RESUME_MS).unref?.();
+    }
+  }
+
   private syncVisibilityAndLayout(): void {
     const active = this.getActiveTab();
     for (const tab of this.tabs) {
@@ -4099,6 +4124,14 @@ export class TabManager implements MirrorViewportLookup {
       this.devtoolsView.setVisible(this.dockOpen);
     }
     this.applyLayout();
+    this.resumeFramesIfNewTabShown();
+  }
+
+  private resumeFramesIfNewTabShown(): void {
+    const shown = this.getActiveTab();
+    if (!shown || shown.sleeping || shown.id === this.lastShownTabId) return;
+    this.lastShownTabId = shown.id;
+    if (shown.mode === DUAL_VIEW) this.resumePaneFramesAfterTabShown(shown);
   }
 
   applyLayout(): void {
