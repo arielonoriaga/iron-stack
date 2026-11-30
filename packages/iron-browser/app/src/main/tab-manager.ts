@@ -117,7 +117,13 @@ import { HeapProfilerManager, type HeapAction } from './heap-profiler';
 import { MirrorRelay, type MirrorViewportLookup } from './mirror-relay';
 import { resolveCrossOriginFrameTarget, type FrameInputTarget } from './oopif-input-target';
 import { PANE_EFFECT_SIDE, paneEffectAllowed } from './pane-effect-claim';
-import { leaderOwnsFollowerAuth, NAV_SYNC, navigationSyncAction, reconcileMayMovePane } from './leader-navigation';
+import {
+  FollowerPullbackLimiter,
+  leaderOwnsFollowerAuth,
+  NAV_SYNC,
+  navigationSyncAction,
+  reconcileMayMovePane,
+} from './leader-navigation';
 import {
   FOLLOWER_POLICY,
   INFLIGHT_WAIT_TIMEOUT_MS,
@@ -258,12 +264,17 @@ function closeWebContentsIfOpen(wc: WebContents): void {
 }
 
 const NAV_MIRROR_SUPPRESS_MS = 3500;
-const FOLLOWER_ROUTE_PULLBACK_SETTLE_MS = 1000;
+const FOLLOWER_ROUTE_PULLBACK_SETTLE_MS = 2000;
 const SPA_ROUTE_SETTLE_MS = 260;
 const MISS_RECONCILE_COOLDOWN_MS = 60_000;
 const MISS_TARGET_NOT_FOUND_SUFFIX = ':target-not-found';
 const DUAL_VIEW: ViewMode = 'dual';
-const NAVIGATION_EVENT = { followerRoutePulledBack: 'follower_route_pulled_back' } as const;
+const NAVIGATION_EVENT = {
+  followerRoutePulledBack: 'follower_route_pulled_back',
+  followerRoutePullbackFailed: 'follower_route_pullback_failed',
+  followerRoutePullbackGaveUp: 'follower_route_pullback_gave_up',
+  followerFullNavigationDiverged: 'follower_full_navigation_diverged',
+} as const;
 
 interface MemoryAuthBounceCheck {
   readonly tab: ManagedTab;
@@ -278,17 +289,6 @@ interface MemoryAuthBounceCheck {
 
 function urlPathname(url: string): string | null {
   return URL.canParse(url) ? new URL(url).pathname : null;
-}
-
-function routerReplaceScript(url: string): string {
-  return `(() => {
-    const u = ${JSON.stringify(url)};
-    if (location.href === u) return true;
-    if (new URL(u).origin !== location.origin) return false;
-    history.replaceState(history.state, '', u);
-    window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
-    return true;
-  })()`;
 }
 
 function inPageNavigationScript(url: string): string {
@@ -435,6 +435,8 @@ export class TabManager implements MirrorViewportLookup {
   private readonly pendingReloads = new Map<string, Promise<void>>();
   private readonly pendingInPageSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly routeReconcileCooldowns = new Map<string, number>();
+  private readonly pendingFollowerPullbacks = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly followerPullbacks = new FollowerPullbackLimiter();
   private readonly beforeReloadHooks = new Set<(tabId: string) => void>();
   private readonly observedViewports = new Map<
     number,
@@ -892,45 +894,68 @@ export class TabManager implements MirrorViewportLookup {
       isInPage,
     });
     if (action === NAV_SYNC.pullFollowerBackToLeader) this.schedulePullFollowerToLeaderRoute(tab.id, role);
+    if (action === NAV_SYNC.leaveFollowerAlone) this.leaveFollowerFullNavigation(tab.id, role);
     return action !== NAV_SYNC.pushToPairedPane;
   }
 
-  private schedulePullFollowerToLeaderRoute(tabId: string, followerRole: ViewportRole): void {
-    const timer = setTimeout(() => {
-      if (this.pendingInPageSyncTimers.get(tabId) === timer) this.pendingInPageSyncTimers.delete(tabId);
-      const tab = this.getTab(tabId);
-      if (this.disposed || !tab || tab.sleeping || tab.mode !== DUAL_VIEW || !tab.mirror || this.pendingReloads.has(tabId)) return;
-      const leaderWc = this.getViewportWebContents(tabId, EFFECT_LEADER_PANE);
-      const followerWc = this.getViewportWebContents(tabId, followerRole);
-      if (!leaderWc || !followerWc || leaderWc.isLoading() || this.wcLoadStates.has(leaderWc.id)) return;
-      const leaderUrl = leaderWc.getURL();
-      if (followerWc.getURL() === leaderUrl || !parseHttpOrigin(leaderUrl)) return;
-      tab.navSuppressUntil[followerRole] = Date.now() + NAV_MIRROR_SUPPRESS_MS;
-      tab.navSuppressUrl[followerRole] = leaderUrl;
-      this.tabEventBus.publish({
-        tabId,
-        viewport: followerRole,
-        domain: 'navigation',
-        kind: NAVIGATION_EVENT.followerRoutePulledBack,
-        summary: leaderUrl,
-      });
-      void this.transitionPaneInPage(tab, followerRole, followerWc, leaderUrl, routerReplaceScript);
-    }, FOLLOWER_ROUTE_PULLBACK_SETTLE_MS);
-    timer.unref?.();
-    this.setInPageSyncTimer(tabId, timer);
+  private leaveFollowerFullNavigation(tabId: string, followerRole: ViewportRole): void {
+    this.cancelFollowerPullback(tabId);
+    const leaderUrl = this.getViewportWebContents(tabId, EFFECT_LEADER_PANE)?.getURL();
+    const followerUrl = this.getViewportWebContents(tabId, followerRole)?.getURL();
+    if (!leaderUrl || !followerUrl || leaderUrl === followerUrl) return;
+    this.publishFollowerNavigation(tabId, followerRole, NAVIGATION_EVENT.followerFullNavigationDiverged, followerUrl);
   }
 
-  private async transitionPaneInPage(
-    tab: ManagedTab,
-    role: ViewportRole,
-    wc: WebContents,
-    url: string,
-    script: (url: string) => string = inPageNavigationScript,
-  ): Promise<boolean> {
+  private cancelFollowerPullback(tabId: string): void {
+    const timer = this.pendingFollowerPullbacks.get(tabId);
+    if (timer) clearTimeout(timer);
+    this.pendingFollowerPullbacks.delete(tabId);
+  }
+
+  private publishFollowerNavigation(tabId: string, followerRole: ViewportRole, kind: string, url: string): void {
+    this.tabEventBus.publish({ tabId, viewport: followerRole, domain: 'navigation', kind, summary: url });
+  }
+
+  private schedulePullFollowerToLeaderRoute(tabId: string, followerRole: ViewportRole): void {
+    this.cancelFollowerPullback(tabId);
+    const timer = setTimeout(() => {
+      this.pendingFollowerPullbacks.delete(tabId);
+      void this.pullFollowerToLeaderRoute(tabId, followerRole);
+    }, FOLLOWER_ROUTE_PULLBACK_SETTLE_MS);
+    timer.unref?.();
+    this.pendingFollowerPullbacks.set(tabId, timer);
+  }
+
+  private async pullFollowerToLeaderRoute(tabId: string, followerRole: ViewportRole): Promise<void> {
+    const tab = this.getTab(tabId);
+    if (this.disposed || !tab || tab.sleeping || tab.mode !== DUAL_VIEW || !tab.mirror || this.pendingReloads.has(tabId)) return;
+    const leaderWc = this.getViewportWebContents(tabId, EFFECT_LEADER_PANE);
+    const followerWc = this.getViewportWebContents(tabId, followerRole);
+    if (!leaderWc || !followerWc || !this.paneIdle(leaderWc) || !this.paneIdle(followerWc)) return;
+    const leaderUrl = leaderWc.getURL();
+    if (followerWc.getURL() === leaderUrl || !parseHttpOrigin(leaderUrl)) return;
+    if (!this.followerPullbacks.tryAcquire(tabId, leaderUrl)) {
+      this.publishFollowerNavigation(tabId, followerRole, NAVIGATION_EVENT.followerRoutePullbackGaveUp, leaderUrl);
+      return;
+    }
+    tab.navSuppressUntil[followerRole] = Date.now() + NAV_MIRROR_SUPPRESS_MS;
+    tab.navSuppressUrl[followerRole] = leaderUrl;
+    this.publishFollowerNavigation(tabId, followerRole, NAVIGATION_EVENT.followerRoutePulledBack, leaderUrl);
+    await this.transitionPaneInPage(tab, followerRole, followerWc, leaderUrl);
+    if (!followerWc.isDestroyed() && followerWc.getURL() !== leaderUrl) {
+      this.publishFollowerNavigation(tabId, followerRole, NAVIGATION_EVENT.followerRoutePullbackFailed, followerWc.getURL());
+    }
+  }
+
+  private paneIdle(wc: WebContents): boolean {
+    return !wc.isDestroyed() && !wc.isLoading() && !this.wcLoadStates.has(wc.id);
+  }
+
+  private async transitionPaneInPage(tab: ManagedTab, role: ViewportRole, wc: WebContents, url: string): Promise<boolean> {
     const replayToken = this.mirrorRelay.beginOpaqueReplay(wc);
     tab.spaSyncInFlight[role] = true;
     try {
-      const transitioned = Boolean(await wc.executeJavaScript(script(url), true));
+      const transitioned = Boolean(await wc.executeJavaScript(inPageNavigationScript(url), true));
       await new Promise<void>((r) => setTimeout(r, 0));
       return transitioned;
     } catch {
@@ -3052,6 +3077,8 @@ export class TabManager implements MirrorViewportLookup {
       }
     }
     this.clearInPageSyncTimer(tab.id);
+    this.cancelFollowerPullback(tab.id);
+    this.followerPullbacks.forget(tab.id);
     this.clearTabReconcileCooldowns(tab.id);
     this.destroyTabViews(tab);
     if (tab.session === 'isolated') {
@@ -7024,6 +7051,8 @@ export class TabManager implements MirrorViewportLookup {
     }
     this.pendingInPageSyncTimers.clear();
     this.routeReconcileCooldowns.clear();
+    for (const timer of this.pendingFollowerPullbacks.values()) clearTimeout(timer);
+    this.pendingFollowerPullbacks.clear();
     this.pendingEmulations.clear();
     this.observedViewports.clear();
     this.activeTracesByTab.clear();

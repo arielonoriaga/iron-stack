@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { leaderOwnsFollowerAuth, NAV_SYNC, navigationSyncAction, reconcileMayMovePane } from '../src/main/leader-navigation';
+import * as nav from '../src/main/leader-navigation';
+
+const { FOLLOWER_PULLBACK_LIMIT, FollowerPullbackLimiter, leaderOwnsFollowerAuth, NAV_SYNC, navigationSyncAction, reconcileMayMovePane } = nav;
 import { DEDUP_MODE } from '../src/shared/types';
 
 const LEADER = 'landscape' as const;
@@ -30,5 +32,20 @@ describe('leader-mode navigation rules', () => {
     expect(reconcileMayMovePane(DEDUP_MODE.symmetric, LEADER, LEADER)).toBe(true);
     expect(leaderOwnsFollowerAuth(DEDUP_MODE.leader)).toBe(true);
     expect(leaderOwnsFollowerAuth(DEDUP_MODE.symmetric)).toBe(false);
+  });
+
+  test('pull-backs to the same leader URL stop after the limit until the window passes or the URL changes', () => {
+    let now = 0;
+    const limiter = new FollowerPullbackLimiter(() => now);
+    for (let i = 0; i < FOLLOWER_PULLBACK_LIMIT.maxAttemptsPerLeaderUrl; i += 1) expect(limiter.tryAcquire('t', '/a')).toBe(true);
+    expect(limiter.tryAcquire('t', '/a')).toBe(false);
+    expect(limiter.tryAcquire('other-tab', '/a')).toBe(true);
+    expect(limiter.tryAcquire('t', '/b')).toBe(true);
+    expect(limiter.tryAcquire('t', '/b')).toBe(true);
+    expect(limiter.tryAcquire('t', '/b')).toBe(false);
+    now += FOLLOWER_PULLBACK_LIMIT.windowMs + 1;
+    expect(limiter.tryAcquire('t', '/b')).toBe(true);
+    limiter.forget('t');
+    expect(limiter.tryAcquire('t', '/b')).toBe(true);
   });
 });

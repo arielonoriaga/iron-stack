@@ -353,6 +353,12 @@ SCENARIOS.push(
       "if(location.search)report('load');" +
       "addEventListener('popstate',()=>{render();report('route');});" +
       'window.__ready=true;') },
+  { id: 'p7bounce', row: 'P7', title: 'leader: follower router redirects back after every pull-back (portrait-shaped pane only)', expectedHits: 0, gesture: true,
+    settleMs: 9000, suite: SUITE.p2, clicks: [FOLLOWER_ONLY_ROUTE_CHANGE],
+    page: () => html('<p>p7bounce</p>',
+      "const report=()=>fetch('/api/p7bounce',{method:'POST',body:location.search});" +
+      "addEventListener('popstate',()=>{report();if(!location.search&&innerHeight>innerWidth)setTimeout(()=>history.replaceState({},'',location.pathname+'?view=narrow'),100);});" +
+      'window.__ready=true;') },
   { id: 'p3iso', row: 'P3b', title: 'leader: isolated-session dual tab, fetch POST on one click', expectedHits: 1, gesture: true, settleMs: 3000,
     suite: 'p2', session: 'isolated', expectedDivergences: 0, page: () => clickPage(postJson('/api/p3iso', '{a:1}')) },
 );
