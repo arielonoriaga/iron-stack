@@ -10,7 +10,10 @@ const PANES_READY_TIMEOUT_MS = 15_000;
 const PANES_READY_POLL_MS = 150;
 const LCG = { multiplier: 1664525, increment: 1013904223, modulus: 0x1_0000_0000 } as const;
 const BUTTONS_PER_PANE = 4;
-const TYPE_STEP_SHARE = 0.25;
+const STEP_KIND = { ownClick: 'ownClick', pairedClick: 'pairedClick', type: 'type', scroll: 'scroll' } as const;
+const STEP_SHARE = { ownClick: 0.45, pairedClick: 0.2, type: 0.25 } as const;
+const SCROLL_RATIO_TOLERANCE = 0.02;
+const SPACER_HEIGHT_PX = 3000;
 const MIN_GAP_MS = 20;
 const MAX_GAP_MS = 120;
 const SETTLE_MS = 3000;
@@ -25,8 +28,14 @@ function parseArgs(argv: string[]) {
     return i >= 0 ? argv[i + 1] : undefined;
   };
   const out = get('--out');
-  if (!out) throw new Error('usage: bun scripts/mirror-input-fuzz.ts --out <dir> [--steps 1000] [--seed 1] [--app <app root>]');
-  return { out, steps: Number(get('--steps') ?? 1000), seed: Number(get('--seed') ?? 1), appRoot: get('--app') };
+  if (!out) throw new Error('usage: bun scripts/mirror-input-fuzz.ts --out <dir> [--steps 1000] [--seed 1] [--concurrent] [--app <app root>]');
+  return {
+    out,
+    steps: Number(get('--steps') ?? 1000),
+    seed: Number(get('--seed') ?? 1),
+    concurrent: argv.includes('--concurrent'),
+    appRoot: get('--app'),
+  };
 }
 
 function seededRandom(seed: number): () => number {
@@ -43,6 +52,7 @@ const FUZZ_PAGE =
   '</style></head><body>' +
   PANES.flatMap((p) => Array.from({ length: BUTTONS_PER_PANE }, (_, i) => '<button id="' + buttonId(p, i) + '">' + p + ' ' + i + '</button>')).join('') +
   PANES.map((p) => '<input id="t_' + p + '" autocomplete="off">').join('') +
+  '<div style="height:' + SPACER_HEIGHT_PX + 'px"></div>' +
   '<script>window.__counts={};document.addEventListener("click",function(e){var id=e.target&&e.target.id;' +
   'if(id&&id.indexOf("b_")===0){window.__counts[id]=(window.__counts[id]||0)+1;}},true);window.__ready=true;</script></body></html>';
 
@@ -59,6 +69,7 @@ async function waitPanesReady(ctl: ControlSocketClientApi, tabId: string): Promi
 interface PaneState {
   counts: Record<string, number>;
   typed: Record<Pane, string>;
+  scrollRatio: number;
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -79,30 +90,43 @@ try {
   await ctl.waitForTabReady(tabId, { timeoutMs: 15_000 });
   if (!(await waitPanesReady(ctl, tabId))) throw new Error('panes never became ready');
 
-  const expectedCounts: Record<string, number> = {};
+  const issuedClicks: Record<string, number> = {};
   const expectedTyped: Record<Pane, string> = { portrait: '', landscape: '' };
-  const stepsByPane: Record<Pane, number> = { portrait: 0, landscape: 0 };
+  const stepsByKind: Record<string, number> = {};
   let failedSteps = 0;
-  const startedAt = Date.now();
-  for (let step = 0; step < args.steps; step += 1) {
-    const pane = PANES[Math.floor(random() * PANES.length)]!;
-    stepsByPane[pane] += 1;
-    const typeStep = random() < TYPE_STEP_SHARE;
-    const request = typeStep
-      ? (() => {
-          const ch = TYPED_ALPHABET[Math.floor(random() * TYPED_ALPHABET.length)]!;
-          expectedTyped[pane] += ch;
-          return { action: 'type', selector: '#t_' + pane, text: ch };
-        })()
-      : (() => {
-          const id = buttonId(pane, Math.floor(random() * BUTTONS_PER_PANE));
-          expectedCounts[id] = (expectedCounts[id] ?? 0) + 1;
-          return { action: 'click', selector: '#' + id };
-        })();
+  const nextStep = (pane: Pane): Record<string, unknown> => {
+    const roll = random();
+    if (roll < STEP_SHARE.ownClick + STEP_SHARE.pairedClick) {
+      const origin = roll < STEP_SHARE.ownClick ? pane : otherPane(pane);
+      const id = buttonId(origin, Math.floor(random() * BUTTONS_PER_PANE));
+      issuedClicks[id] = (issuedClicks[id] ?? 0) + 1;
+      stepsByKind[origin === pane ? STEP_KIND.ownClick : STEP_KIND.pairedClick] = (stepsByKind[origin === pane ? STEP_KIND.ownClick : STEP_KIND.pairedClick] ?? 0) + 1;
+      return { action: 'click', selector: '#' + id };
+    }
+    if (roll < STEP_SHARE.ownClick + STEP_SHARE.pairedClick + STEP_SHARE.type) {
+      const ch = TYPED_ALPHABET[Math.floor(random() * TYPED_ALPHABET.length)]!;
+      expectedTyped[pane] += ch;
+      stepsByKind[STEP_KIND.type] = (stepsByKind[STEP_KIND.type] ?? 0) + 1;
+      return { action: 'type', selector: '#t_' + pane, text: ch };
+    }
+    stepsByKind[STEP_KIND.scroll] = (stepsByKind[STEP_KIND.scroll] ?? 0) + 1;
+    return { action: 'scroll', ratio_y: Math.round(random() * 100) / 100 };
+  };
+  const runStep = async (pane: Pane) => {
     const reply = await ctl
-      .request<{ outcomes?: Record<string, { ok?: boolean }> }>('browser_interact', { tab_id: tabId, viewport: pane, simulate_human: true, ...request })
+      .request<{ outcomes?: Record<string, { ok?: boolean }> }>('browser_interact', {
+        tab_id: tabId,
+        viewport: pane,
+        simulate_human: true,
+        ...nextStep(pane),
+      })
       .catch(() => null);
     if (!reply?.outcomes?.[pane]?.ok) failedSteps += 1;
+  };
+  const startedAt = Date.now();
+  for (let step = 0; step < args.steps; step += args.concurrent ? PANES.length : 1) {
+    if (args.concurrent) await Promise.all(PANES.map(runStep));
+    else await runStep(PANES[Math.floor(random() * PANES.length)]!);
     await sleep(MIN_GAP_MS + Math.floor(random() * (MAX_GAP_MS - MIN_GAP_MS)));
   }
   const driveMs = Date.now() - startedAt;
@@ -114,41 +138,42 @@ try {
       ctl,
       tabId,
       pane,
-      '{counts:window.__counts,typed:{portrait:document.getElementById("t_portrait").value,landscape:document.getElementById("t_landscape").value}}',
+      '{counts:window.__counts,scrollRatio:window.scrollY/Math.max(1,document.documentElement.scrollHeight-innerHeight),' +
+        'typed:{portrait:document.getElementById("t_portrait").value,landscape:document.getElementById("t_landscape").value}}',
     )) as PaneState;
   }
-  const perOrigin = Object.fromEntries(
-    PANES.map((origin) => {
-      const target = otherPane(origin);
-      let echoClicks = 0;
-      let lostClicks = 0;
-      let sourceDispatchLoss = 0;
-      for (let i = 0; i < BUTTONS_PER_PANE; i += 1) {
-        const id = buttonId(origin, i);
-        const expected = expectedCounts[id] ?? 0;
-        const atSource = panes[origin].counts[id] ?? 0;
-        const atTarget = panes[target].counts[id] ?? 0;
-        echoClicks += Math.max(0, atSource - expected) + Math.max(0, atTarget - atSource);
-        lostClicks += Math.max(0, atSource - atTarget);
-        sourceDispatchLoss += Math.max(0, expected - atSource);
-      }
-      const typedMirrored = panes[origin].typed[origin] === panes[target].typed[origin];
-      const typedAtSourceExact = panes[origin].typed[origin] === expectedTyped[origin];
-      return [origin, { echoClicks, lostClicks, sourceDispatchLoss, typedMirrored, typedAtSourceExact }];
-    }),
-  );
+  let echoClicks = 0;
+  let lostClicks = 0;
+  let sourceDispatchLoss = 0;
+  for (const [id, issued] of Object.entries(issuedClicks)) {
+    const [atPortrait, atLandscape] = PANES.map((p) => panes[p].counts[id] ?? 0) as [number, number];
+    echoClicks += Math.max(0, Math.max(atPortrait, atLandscape) - issued);
+    lostClicks += Math.abs(atPortrait - atLandscape);
+    sourceDispatchLoss += Math.max(0, issued - Math.max(atPortrait, atLandscape));
+  }
+  const typedMirrored = PANES.every((field) => panes.portrait.typed[field] === panes.landscape.typed[field]);
+  const typedAtSourceExact = PANES.every((field) => panes[field].typed[field] === expectedTyped[field]);
+  const scrollConverged = Math.abs(panes.portrait.scrollRatio - panes.landscape.scrollRatio) <= SCROLL_RATIO_TOLERANCE;
   const summary = {
     steps: args.steps,
     seed: args.seed,
-    stepsByPane,
+    concurrent: args.concurrent,
+    stepsByKind,
     failedSteps,
     driveMs,
-    expectedCounts,
-    expectedTyped,
-    perOrigin,
-    pass: PANES.every((p) => perOrigin[p]!.echoClicks === 0 && perOrigin[p]!.lostClicks === 0 && perOrigin[p]!.typedMirrored),
+    echoClicks,
+    lostClicks,
+    sourceDispatchLoss,
+    typedMirrored,
+    typedAtSourceExact,
+    scrollConverged,
+    scrollRatios: { portrait: panes.portrait.scrollRatio, landscape: panes.landscape.scrollRatio },
+    pass: echoClicks === 0 && lostClicks === 0 && typedMirrored && scrollConverged,
   };
-  fs.writeFileSync(path.join(args.out, 'fuzz-seed-' + args.seed + '.json'), JSON.stringify({ ...summary, panes }, null, 2));
+  fs.writeFileSync(
+    path.join(args.out, 'fuzz-seed-' + args.seed + (args.concurrent ? '-concurrent' : '') + '.json'),
+    JSON.stringify({ ...summary, issuedClicks, expectedTyped, panes }, null, 2),
+  );
   console.log(JSON.stringify(summary));
 } finally {
   await session.close();

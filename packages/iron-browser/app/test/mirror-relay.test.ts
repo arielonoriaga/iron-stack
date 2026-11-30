@@ -1016,14 +1016,21 @@ describe('MirrorRelay M4A security & replication', () => {
       await replay;
       return (landscape.replayMessages[spansBefore]!.payload as { spec: unknown }).spec;
     };
-    expect(await specOf({ kind: 'keyup', fingerprint: makeButtonFp(), key: 'q', code: 'KeyQ', modifiers: [] })).toEqual({ keys: ['q'] });
+    expect(await specOf({ kind: 'keyup', fingerprint: makeButtonFp(), key: 'q', code: 'KeyQ', modifiers: ['shift'] })).toEqual({
+      keys: ['shift+q'],
+    });
     expect(await specOf({ kind: 'wheel', fingerprint: makeButtonFp(), deltaX: 0, deltaY: 10 })).toEqual({
       points: [{ x: 100, y: 100 }],
       scroll: true,
+      scale: 1,
     });
     expect(
-      await specOf({ kind: 'input', fingerprint: makeButtonFp({ tag: 'input' }), value: 'abc' }),
-    ).toEqual({ keys: ['a', 'Backspace', 'Delete'], text: 'abc', scroll: true });
+      await specOf({ kind: 'input', fingerprint: makeButtonFp({ tag: 'input' }), value: 'abc', insertedText: 'c' }),
+    ).toEqual({ keys: ['control+a', 'Backspace', 'Delete'], texts: ['c', 'abc'], scroll: true, scale: 1 });
+    expect(await specOf({ kind: 'click', fingerprint: makeButtonFp(), button: 'left', clickCount: 1, modifiers: [] })).toEqual({
+      scroll: true,
+      scale: 1,
+    });
   });
 
   test('tagged echoes are dropped, while untagged input from the pane being replayed into is still mirrored', async () => {

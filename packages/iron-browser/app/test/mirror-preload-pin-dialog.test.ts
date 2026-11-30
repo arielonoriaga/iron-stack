@@ -298,6 +298,7 @@ async function loadPreloadInVm() {
   ) => {
     let propagationStopped = false;
     const ev: any = {
+      type,
       isTrusted: true,
       defaultPrevented: false,
       ctrlKey: false,
@@ -654,39 +655,53 @@ describe('mirror-preload replay echo tagging', () => {
   const REPLAY_END = CHANNEL.replayEnd;
   const capturesOf = (env: Awaited<ReturnType<typeof loadPreloadInVm>>, kind: string) =>
     env.sent.filter((s) => s.channel === CHANNEL.capture && s.payload.kind === kind).map((s) => s.payload);
+  const stopPropagation = (ev: any) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+  };
+  const pinKey = async (env: Awaited<ReturnType<typeof loadPreloadInVm>>, digit: string) =>
+    env.dispatchBlinkEvent('keydown', { key: digit, code: 'Digit' + digit, target: env.pinInput }, stopPropagation);
+  const envWithoutDialog = async () => {
+    const env = await loadPreloadInVm();
+    env.setDialogMode('none');
+    return env;
+  };
+  const beginReplayAt = (env: Awaited<ReturnType<typeof loadPreloadInVm>>, token: string, x: number, y: number) =>
+    env.emitIpc(REPLAY_BEGIN, { token, spec: { points: [{ x, y }] } });
+  const clickReplayTags = (env: Awaited<ReturnType<typeof loadPreloadInVm>>) => capturesOf(env, 'click').map((c) => c.replayOf);
   const clickAt = async (env: Awaited<ReturnType<typeof loadPreloadInVm>>, x: number, y: number) => {
-    await env.dispatchBlinkEvent('pointerdown', { button: 0, clientX: x, clientY: y, target: env.textInput });
-    await env.dispatchBlinkEvent('click', { button: 0, detail: 1, clientX: x, clientY: y, target: env.textInput });
+    await pressAndRelease(env, x, y);
     await env.advanceTime(5);
+  };
+  const pressAndRelease = async (env: Awaited<ReturnType<typeof loadPreloadInVm>>, x: number, y: number) => {
+    await env.dispatchBlinkEvent('pointerdown', { button: 0, clientX: x, clientY: y, target: env.innerCloseBtn });
+    await env.dispatchBlinkEvent('pointerup', { button: 0, clientX: x, clientY: y, target: env.innerCloseBtn });
+    await env.dispatchBlinkEvent('click', { button: 0, detail: 1, clientX: x, clientY: y, target: env.innerCloseBtn });
   };
 
   test('a trusted click at an open replay point is tagged with that replay, a click elsewhere is not', async () => {
-    const env = await loadPreloadInVm();
-    env.setDialogMode('none');
-    env.emitIpc(REPLAY_BEGIN, { token: 'replay-click', spec: { points: [{ x: 50, y: 60 }] } });
+    const env = await envWithoutDialog();
+    beginReplayAt(env, 'replay-click', 50, 60);
     await clickAt(env, 51, 59);
     await clickAt(env, 300, 300);
-    expect(capturesOf(env, 'click').map((c) => c.replayOf)).toEqual(['replay-click', undefined]);
+    expect(clickReplayTags(env)).toEqual(['replay-click', undefined]);
   });
 
   test('a real click right after a replayed one, before any timer runs, is not tagged', async () => {
-    const env = await loadPreloadInVm();
-    env.setDialogMode('none');
-    env.emitIpc(REPLAY_BEGIN, { token: 'replay-burst', spec: { points: [{ x: 50, y: 60 }] } });
+    const env = await envWithoutDialog();
+    beginReplayAt(env, 'replay-burst', 50, 60);
     for (const [x, y] of [
       [50, 60],
       [300, 300],
     ] as const) {
-      await env.dispatchBlinkEvent('pointerdown', { button: 0, clientX: x, clientY: y, target: env.textInput });
-      await env.dispatchBlinkEvent('click', { button: 0, detail: 1, clientX: x, clientY: y, target: env.textInput });
+      await pressAndRelease(env, x, y);
     }
     await env.advanceTime(5);
-    expect(capturesOf(env, 'click').map((c) => c.replayOf)).toEqual(['replay-burst', undefined]);
+    expect(clickReplayTags(env)).toEqual(['replay-burst', undefined]);
   });
 
   test('the point a replayed resolveTarget returns is registered for that replay', async () => {
-    const env = await loadPreloadInVm();
-    env.setDialogMode('none');
+    const env = await envWithoutDialog();
     env.emitIpc(REPLAY_BEGIN, { token: 'replay-resolved', spec: {} });
     for (const handler of env.domQueryHandlers) {
       handler({}, {
@@ -702,14 +717,14 @@ describe('mirror-preload replay echo tagging', () => {
     const reply = env.sent.find((s) => s.channel === CHANNEL.domQueryReply)!.payload.result;
     expect(reply.found).toBe(true);
     await clickAt(env, reply.x, reply.y);
-    expect(capturesOf(env, 'click').map((c) => c.replayOf)).toEqual(['replay-resolved']);
+    expect(clickReplayTags(env)).toEqual(['replay-resolved']);
   });
 
   test('a capture deferred to the overlay-dismiss timer keeps the tag of the pointerdown that started it', async () => {
     const env = await loadPreloadInVm();
     env.setDialogMode('kobalte');
     env.dialogCard.removeAttribute('data-closed');
-    env.emitIpc(REPLAY_BEGIN, { token: 'replay-dismiss', spec: { points: [{ x: 10, y: 10 }] } });
+    beginReplayAt(env, 'replay-dismiss', 10, 10);
     await env.dispatchBlinkEvent('pointerdown', { button: 0, clientX: 10, clientY: 10, target: env.backdrop }, () =>
       env.dialogCard.setAttribute('data-closed', ''),
     );
@@ -723,13 +738,9 @@ describe('mirror-preload replay echo tagging', () => {
   test('a replayed key is tagged even when the page stops propagation, another key is not', async () => {
     const env = await loadPreloadInVm();
     env.emitIpc(REPLAY_BEGIN, { token: 'replay-key', spec: { keys: ['1'] } });
-    const stopPropagation = (ev: any) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-    };
-    await env.dispatchBlinkEvent('keydown', { key: '1', code: 'Digit1', target: env.pinInput }, stopPropagation);
+    await pinKey(env, '1');
     await env.advanceTime(5);
-    await env.dispatchBlinkEvent('keydown', { key: '2', code: 'Digit2', target: env.pinInput }, stopPropagation);
+    await pinKey(env, '2');
     await env.advanceTime(5);
     expect(capturesOf(env, 'keydown').map((c) => [c.key, c.replayOf])).toEqual([
       ['1', 'replay-key'],
@@ -737,17 +748,80 @@ describe('mirror-preload replay echo tagging', () => {
     ]);
   });
 
-  test('a replay stays open until two frames after its end, and a hidden page closes it at the hard cap', async () => {
+  test('a real key finalized after a replayed key set the tag stays untagged', async () => {
     const env = await loadPreloadInVm();
-    env.setDialogMode('none');
-    env.emitIpc(REPLAY_BEGIN, { token: 'replay-settle', spec: { points: [{ x: 50, y: 60 }] } });
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-key', spec: { keys: ['1'] } });
+    await pinKey(env, '2');
+    await pinKey(env, '1');
+    await env.advanceTime(5);
+    expect(capturesOf(env, 'keydown').map((c) => [c.key, c.replayOf])).toEqual([
+      ['2', undefined],
+      ['1', 'replay-key'],
+    ]);
+  });
+
+  test('a replayed ctrl+a does not swallow a real plain "a"', async () => {
+    const env = await loadPreloadInVm();
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-select-all', spec: { keys: ['control+a'] } });
+    await env.dispatchBlinkEvent('keydown', { key: 'a', code: 'KeyA', target: env.innerCloseBtn });
+    await env.dispatchBlinkEvent('keydown', { key: 'a', code: 'KeyA', ctrlKey: true, target: env.innerCloseBtn });
+    await env.advanceTime(5);
+    expect(capturesOf(env, 'keydown').map((c) => [c.modifiers.join('+'), c.replayOf])).toEqual([
+      ['', undefined],
+      ['control', 'replay-select-all'],
+    ]);
+  });
+
+  test('typed text is tagged only when it is exactly the replayed text', async () => {
+    const env = await loadPreloadInVm();
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-text', spec: { texts: ['hello'] } });
+    for (const data of ['e', 'hello', 'hello']) {
+      await env.dispatchBlinkEvent('beforeinput', { data, inputType: 'insertText', target: env.textInput });
+      await env.dispatchBlinkEvent('input', { data, inputType: 'insertText', target: env.textInput });
+      await env.advanceTime(5);
+    }
+    expect(capturesOf(env, 'input').map((c) => c.replayOf)).toEqual([undefined, 'replay-text', undefined]);
+  });
+
+  test('a held key released by blur keeps the tag of the replay that pressed it', async () => {
+    const env = await loadPreloadInVm();
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-enter', spec: { keys: ['Enter'] } });
+    await env.dispatchBlinkEvent('keydown', { key: 'Enter', code: 'Enter', target: env.innerCloseBtn });
+    await env.advanceTime(5);
+    await env.dispatchBlinkEvent('blur', {});
+    expect(capturesOf(env, 'keyup').map((c) => [c.key, c.replayOf])).toEqual([['Enter', 'replay-enter']]);
+  });
+
+  test('a real wheel coalesced into the same frame as a replayed one is sent as its own untagged batch', async () => {
+    const env = await loadPreloadInVm();
+    beginReplayAt(env, 'replay-wheel', 100, 100);
+    await env.dispatchBlinkEvent('wheel', { deltaX: 0, deltaY: 40, clientX: 100, clientY: 100, target: env.textInput });
+    await env.dispatchBlinkEvent('wheel', { deltaX: 0, deltaY: 25, clientX: 600, clientY: 400, target: env.textInput });
+    await env.runFrames(1);
+    expect(capturesOf(env, 'wheel').map((c) => [c.deltaY, c.replayOf])).toEqual([
+      [40, 'replay-wheel'],
+      [25, undefined],
+    ]);
+  });
+
+  test('a real click at the same point right after the replayed click released it is not tagged', async () => {
+    const env = await envWithoutDialog();
+    beginReplayAt(env, 'replay-once', 50, 60);
+    await clickAt(env, 50, 60);
+    await clickAt(env, 50, 60);
+    expect(clickReplayTags(env)).toEqual(['replay-once', undefined]);
+  });
+
+  test('a replay stays open until two frames after its end, and a hidden page closes it at the hard cap', async () => {
+    const env = await envWithoutDialog();
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-settle', spec: { points: [{ x: 50, y: 60 }, { x: 50, y: 60 }] } });
     env.emitIpc(REPLAY_END, { token: 'replay-settle' });
     await clickAt(env, 50, 60);
     await env.runFrames(2);
     await clickAt(env, 50, 60);
-    expect(capturesOf(env, 'click').map((c) => c.replayOf)).toEqual(['replay-settle', undefined]);
+    expect(clickReplayTags(env)).toEqual(['replay-settle', undefined]);
 
-    env.emitIpc(REPLAY_BEGIN, { token: 'replay-hidden', spec: { points: [{ x: 50, y: 60 }] } });
+    beginReplayAt(env, 'replay-hidden', 50, 60);
     env.emitIpc(REPLAY_END, { token: 'replay-hidden' });
     await env.advanceTime(3000);
     await clickAt(env, 50, 60);

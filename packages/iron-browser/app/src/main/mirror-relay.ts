@@ -44,7 +44,7 @@ import {
   shouldSuppressSyntheticClick,
   type ToggleStateMap,
 } from '../shared/mirror-core';
-import type { ReplayEchoPoint, ReplayEchoSpec } from '../shared/replay-echo-expectations';
+import { replayKeyId, type ReplayEchoPoint, type ReplayEchoSpec } from '../shared/replay-echo-expectations';
 import type {
   ClippedElementDetail,
   ElementFingerprint,
@@ -56,7 +56,7 @@ import type {
 export const REPLAY_ECHO_CHANNEL = { begin: 'iron:replay-begin', end: 'iron:replay-end' } as const;
 const OPAQUE_REPLAY_SPEC: ReplayEchoSpec = { any: true };
 const WHEEL_FALLBACK_POINT: ReplayEchoPoint = { x: 100, y: 100 };
-const INPUT_REPLAY_KEYS = ['a', 'Backspace', 'Delete'];
+const INPUT_REPLAY_KEYS = [replayKeyId('a', ['control']), 'Backspace', 'Delete'];
 
 function isReplayEcho(rec: Record<string, unknown>): boolean {
   return typeof rec.replayOf === 'string';
@@ -998,7 +998,7 @@ export class MirrorRelay {
     if (capture.kind === 'scroll') {
       const ratioX = Number.isFinite(capture.ratioX) ? Math.min(Math.max(capture.ratioX, 0), 1) : 0;
       const ratioY = Number.isFinite(capture.ratioY) ? Math.min(Math.max(capture.ratioY, 0), 1) : 0;
-      const replayToken = this.beginPaneReplay(targetWc, { scroll: true });
+      const replayToken = this.beginPaneReplay(targetWc, {});
       try {
         await this.queryDom(targetWc, 'applyScroll', { ratioX, ratioY }, 1500, queryMeta);
       } finally {
@@ -1009,7 +1009,7 @@ export class MirrorRelay {
 
     if (capture.kind === 'wheel') {
       if (!Number.isFinite(capture.deltaX) || !Number.isFinite(capture.deltaY)) return;
-      const replayToken = this.beginPaneReplay(targetWc, { points: [WHEEL_FALLBACK_POINT], scroll: true });
+      const replayToken = this.beginPaneReplay(targetWc, { points: [WHEEL_FALLBACK_POINT], scroll: true, scale: targetScale });
       try {
         const target = await this.queryDom(
           targetWc,
@@ -1042,7 +1042,12 @@ export class MirrorRelay {
     }
 
     if (capture.kind === 'input' || capture.kind === 'change') {
-      const replayToken = this.beginPaneReplay(targetWc, { keys: INPUT_REPLAY_KEYS, text: capture.value, scroll: true });
+      const replayToken = this.beginPaneReplay(targetWc, {
+        keys: INPUT_REPLAY_KEYS,
+        texts: [capture.insertedText, capture.value].filter((t): t is string => Boolean(t)),
+        scroll: true,
+        scale: targetScale,
+      });
       try {
         const focused = await this.queryDom(
           targetWc,
@@ -1110,7 +1115,11 @@ export class MirrorRelay {
     }
 
     if (capture.kind === 'keydown') {
-      const replayToken = this.beginPaneReplay(targetWc, { keys: [capture.key], scroll: true });
+      const replayToken = this.beginPaneReplay(targetWc, {
+        keys: [replayKeyId(capture.key, capture.modifiers)],
+        scroll: true,
+        scale: targetScale,
+      });
       try {
         const target = await this.queryDom(
           targetWc,
@@ -1151,7 +1160,7 @@ export class MirrorRelay {
           const autoUpTimer = setTimeout(() => {
             paneMap?.delete(codeKey);
             if (canStillDispatch()) {
-              const autoUpReplay = this.beginPaneReplay(targetWc, { keys: [capture.key] });
+              const autoUpReplay = this.beginPaneReplay(targetWc, { keys: [replayKeyId(capture.key, capture.modifiers)] });
               void this.dispatchTrustedKeyPhase(
                 targetWc,
                 'up',
@@ -1200,7 +1209,7 @@ export class MirrorRelay {
         paneMap.delete(codeKey);
         paneMap.delete(capture.key);
       }
-      const replayToken = this.beginPaneReplay(targetWc, { keys: [capture.key] });
+      const replayToken = this.beginPaneReplay(targetWc, { keys: [replayKeyId(capture.key, capture.modifiers)] });
       try {
         if (!canStillDispatch()) return;
         await this.dispatchTrustedKeyPhase(
@@ -1223,7 +1232,7 @@ export class MirrorRelay {
       if (!isDragOrSliderTarget(capture.fingerprint)) {
         return;
       }
-      const replayToken = this.beginPaneReplay(targetWc, { scroll: true });
+      const replayToken = this.beginPaneReplay(targetWc, { scale: targetScale });
       try {
         const target = await this.queryDom(
           targetWc,
@@ -1270,7 +1279,7 @@ export class MirrorRelay {
         return;
       }
       this.activeDrags.delete(dragKey);
-      const replayToken = this.beginPaneReplay(targetWc, { points: [{ x: drag.lastX, y: drag.lastY }], scroll: true });
+      const replayToken = this.beginPaneReplay(targetWc, { points: [{ x: drag.lastX, y: drag.lastY }], scale: targetScale });
       try {
         const target = await this.queryDom(
           targetWc,
@@ -1308,7 +1317,10 @@ export class MirrorRelay {
 
     if (capture.kind === 'hover') {
       const drag = this.activeDrags.get(dragKey);
-      const replayToken = this.beginPaneReplay(targetWc, { points: drag ? [{ x: drag.lastX, y: drag.lastY }] : [], scroll: true });
+      const replayToken = this.beginPaneReplay(targetWc, {
+        points: drag ? [{ x: drag.lastX, y: drag.lastY }] : [],
+        scale: targetScale,
+      });
       try {
         if (drag) {
           const target = await this.queryDom(
@@ -1380,7 +1392,7 @@ export class MirrorRelay {
         return;
       }
 
-      const replayToken = this.beginPaneReplay(targetWc, { scroll: true });
+      const replayToken = this.beginPaneReplay(targetWc, { scroll: true, scale: targetScale });
       try {
         const target = await this.queryDom(
           targetWc,

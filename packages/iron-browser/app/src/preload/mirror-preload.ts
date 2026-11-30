@@ -16,16 +16,17 @@ import {
   redactOuterHtml,
   TOGGLE_STATE_ATTRIBUTES,
 } from '../shared/mirror-core';
-import { parseReplayEchoSpec, ReplayEchoExpectations } from '../shared/replay-echo-expectations';
+import { parseReplayEchoSpec, ReplayEchoExpectations, replayKeyId } from '../shared/replay-echo-expectations';
 import type { ElementFingerprint, MirrorCaptureEvent } from '../shared/types';
 
 let suppressScrollCapture = false;
 
 const REPLAY_SETTLE_QUIET_FRAMES = 2;
-const REPLAY_SETTLE_MAX_FRAMES = 120;
+const POINTER_RELEASE_EVENT = 'pointerup';
+const REPLAY_SETTLE_MAX_FRAMES = 30;
 const REPLAY_SETTLE_HARD_CAP_MS = 3000;
 const replayEchoes = new ReplayEchoExpectations();
-const replayTagByEvent = new WeakMap<Event, string>();
+const replayTagByEvent = new WeakMap<Event, string | null>();
 let activeReplayTag: string | undefined;
 let replayTagClearScheduled = false;
 let topScrollEventCount = 0;
@@ -51,7 +52,10 @@ function withReplayTag(tag: string | undefined, send: () => void): void {
 }
 
 function underEventReplayTag<E extends Event>(handler: (ev: E) => void): (ev: E) => void {
-  return (ev) => withReplayTag(replayTagByEvent.get(ev) ?? activeReplayTag, () => handler(ev));
+  return (ev) => {
+    const tag = replayTagByEvent.has(ev) ? (replayTagByEvent.get(ev) ?? undefined) : activeReplayTag;
+    withReplayTag(tag, () => handler(ev));
+  };
 }
 
 function tagReplayEcho<T extends object>(payload: T): T | (T & { replayOf: string }) {
@@ -108,6 +112,15 @@ function setupReplayEchoBridge(): void {
 
 function finalizeEvenIfTargetStopsPropagation<E extends Event>(finalizeInBubblePhase: (ev: E) => void, ev: E): void {
   setTimeout(() => finalizeInBubblePhase(ev), 0);
+}
+
+function flushWhenReplayTagChanges<T extends { readonly replayOf: string | undefined }>(
+  pending: T | null,
+  flush: (pending: T) => void,
+): T | null {
+  if (!pending || pending.replayOf === activeReplayTag) return pending;
+  flush(pending);
+  return null;
 }
 
 function isTopDocumentScroll(ev: Event): boolean {
@@ -697,16 +710,21 @@ function attachReplayEchoClassifier(win: Window, doc: Document): void {
   };
   const classifyPointer = (ev: MouseEvent) => {
     if (!ev.isTrusted) return;
+    if (replayEchoes.openCount() === 0) {
+      setActiveReplayTag(undefined);
+      return;
+    }
     const offset = topOffset();
-    setActiveReplayTag(replayEchoes.tokenForPointer(ev.clientX + offset.x, ev.clientY + offset.y));
+    const releasesPoint = ev.type === POINTER_RELEASE_EVENT;
+    setActiveReplayTag(replayEchoes.tokenForPointer(ev.clientX + offset.x, ev.clientY + offset.y, releasesPoint));
   };
   const classifyKey = (ev: KeyboardEvent) => {
     if (!ev.isTrusted) return;
-    setActiveReplayTag(replayEchoes.tokenForKey(ev.key));
-    if (activeReplayTag) replayTagByEvent.set(ev, activeReplayTag);
+    setActiveReplayTag(replayEchoes.tokenForKey(replayKeyId(ev.key, getModifiers(ev))));
+    replayTagByEvent.set(ev, activeReplayTag ?? null);
   };
   const rememberClickTag = (ev: MouseEvent) => {
-    if (ev.isTrusted && activeReplayTag) replayTagByEvent.set(ev, activeReplayTag);
+    if (ev.isTrusted) replayTagByEvent.set(ev, activeReplayTag ?? null);
   };
   const classifyInsertedText = (ev: Event) => {
     const data = (ev as InputEvent).data;
@@ -715,7 +733,7 @@ function attachReplayEchoClassifier(win: Window, doc: Document): void {
     if (tag) setActiveReplayTag(tag);
   };
   const listen = { capture: true, passive: true } as const;
-  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'mousedown', 'mouseup', 'wheel'] as const) {
+  for (const type of ['pointerdown', 'pointermove', POINTER_RELEASE_EVENT, 'wheel'] as const) {
     win.addEventListener(type, classifyPointer, listen);
   }
   win.addEventListener('keydown', classifyKey, listen);
@@ -973,6 +991,7 @@ function setupCaptureListeners(): void {
     lastClientX: number;
     lastClientY: number;
     modifiers: string[];
+    replayOf: string | undefined;
     rafId: number | null;
     pendingMove: {
       clientX: number;
@@ -1031,6 +1050,7 @@ function setupCaptureListeners(): void {
       key: string;
       code: string;
       sensitive: boolean;
+      replayOf: string | undefined;
     }
   >();
 
@@ -1064,14 +1084,16 @@ function setupCaptureListeners(): void {
     const cx = useOwnCoords && clientX !== undefined ? clientX : drag.lastClientX;
     const cy = useOwnCoords && clientY !== undefined ? clientY : drag.lastClientY;
     const mods = modifiers ?? drag.modifiers;
-    sendCapture({
-      kind: 'pointerup',
-      fingerprint: buildFingerprint(drag.el, cx, cy, drag.el),
-      button: 'left',
-      clickCount: 1,
-      modifiers: mods,
-      ...buildCaptureMeta(drag.el, cx, cy, drag.pointerType),
-    });
+    withReplayTag(sourceWin ? activeReplayTag : drag.replayOf, () =>
+      sendCapture({
+        kind: 'pointerup',
+        fingerprint: buildFingerprint(drag.el, cx, cy, drag.el),
+        button: 'left',
+        clickCount: 1,
+        modifiers: mods,
+        ...buildCaptureMeta(drag.el, cx, cy, drag.pointerType),
+      }),
+    );
   };
 
   const attachWindowListeners = (win: Window, doc: Document, isTop: boolean) => {
@@ -1112,6 +1134,7 @@ function setupCaptureListeners(): void {
             lastClientX: ev.clientX,
             lastClientY: ev.clientY,
             modifiers: mods,
+            replayOf: activeReplayTag,
             rafId: null,
             pendingMove: null,
           };
@@ -1181,6 +1204,19 @@ function setupCaptureListeners(): void {
       { capture: true, passive: true },
     );
 
+    type DragMove = NonNullable<NonNullable<typeof activeDrag>['pendingMove']>;
+    const sendDragHover = (drag: NonNullable<typeof activeDrag>, move: DragMove) =>
+      withReplayTag(move.replayOf, () =>
+        sendCapture({
+          kind: 'hover',
+          fingerprint: buildFingerprint(drag.el, move.clientX, move.clientY, drag.el),
+          button: 'left',
+          clickCount: 0,
+          modifiers: move.modifiers,
+          ...buildCaptureMeta(drag.el, move.clientX, move.clientY, move.pointerType),
+        }),
+      );
+
     win.addEventListener(
       'pointermove',
       (ev) => {
@@ -1188,6 +1224,8 @@ function setupCaptureListeners(): void {
         if (win !== activeDrag.win) return;
         activeDrag.lastClientX = ev.clientX;
         activeDrag.lastClientY = ev.clientY;
+        const drag = activeDrag;
+        flushWhenReplayTagChanges(drag.pendingMove, (move) => sendDragHover(drag, move));
         activeDrag.pendingMove = {
           clientX: ev.clientX,
           clientY: ev.clientY,
@@ -1195,23 +1233,13 @@ function setupCaptureListeners(): void {
           pointerType: ev.pointerType || activeDrag.pointerType,
           replayOf: activeReplayTag,
         };
-        if (activeDrag.rafId !== null) return;
-        const drag = activeDrag;
+        if (drag.rafId !== null) return;
         drag.rafId = drag.win.requestAnimationFrame(() => {
           drag.rafId = null;
           if (activeDrag !== drag || !drag.pendingMove) return;
           const move = drag.pendingMove;
           drag.pendingMove = null;
-          withReplayTag(move.replayOf, () =>
-            sendCapture({
-              kind: 'hover',
-              fingerprint: buildFingerprint(drag.el, move.clientX, move.clientY, drag.el),
-              button: 'left',
-              clickCount: 0,
-              modifiers: move.modifiers,
-              ...buildCaptureMeta(drag.el, move.clientX, move.clientY, move.pointerType),
-            }),
-          );
+          sendDragHover(drag, move);
         });
       },
       { capture: true, passive: true },
@@ -1442,7 +1470,7 @@ function setupCaptureListeners(): void {
         const oldest = relayedHeldKeys.keys().next().value;
         if (oldest !== undefined) relayedHeldKeys.delete(oldest);
       }
-      relayedHeldKeys.set(codeKey, { fp, meta, key, code, sensitive });
+      relayedHeldKeys.set(codeKey, { fp, meta, key, code, sensitive, replayOf: activeReplayTag });
     };
 
     const releaseAllHeldKeys = () => {
@@ -1451,15 +1479,17 @@ function setupCaptureListeners(): void {
       const entries = Array.from(relayedHeldKeys.values());
       relayedHeldKeys.clear();
       for (const held of entries) {
-        sendCapture({
-          kind: 'keyup',
-          fingerprint: held.fp,
-          key: held.key,
-          code: held.code,
-          modifiers: [],
-          sensitive: held.sensitive,
-          ...held.meta,
-        });
+        withReplayTag(held.replayOf, () =>
+          sendCapture({
+            kind: 'keyup',
+            fingerprint: held.fp,
+            key: held.key,
+            code: held.code,
+            modifiers: [],
+            sensitive: held.sensitive,
+            ...held.meta,
+          }),
+        );
       }
     };
 
@@ -1690,6 +1720,16 @@ function setupCaptureListeners(): void {
       clientY: number;
       replayOf: string | undefined;
     } | null = null;
+    const sendWheelBatch = (batch: NonNullable<typeof pendingWheel>) =>
+      withReplayTag(batch.replayOf, () =>
+        sendCapture({
+          kind: 'wheel',
+          fingerprint: buildFingerprint(batch.el, batch.clientX, batch.clientY, batch.el),
+          deltaX: batch.deltaX,
+          deltaY: batch.deltaY,
+          ...buildCaptureMeta(batch.el, batch.clientX, batch.clientY),
+        }),
+      );
 
     win.addEventListener(
       'wheel',
@@ -1702,13 +1742,13 @@ function setupCaptureListeners(): void {
         const el = isElementNode(rawTarget) ? rawTarget : fallbackEl;
         if (!el) return;
 
+        pendingWheel = flushWhenReplayTagChanges(pendingWheel, sendWheelBatch);
         if (pendingWheel) {
           pendingWheel.el = el;
           pendingWheel.deltaX += ev.deltaX;
           pendingWheel.deltaY += ev.deltaY;
           pendingWheel.clientX = ev.clientX;
           pendingWheel.clientY = ev.clientY;
-          pendingWheel.replayOf = activeReplayTag;
         } else {
           pendingWheel = {
             el,
@@ -1726,15 +1766,7 @@ function setupCaptureListeners(): void {
           const batch = pendingWheel;
           pendingWheel = null;
           if (!batch) return;
-          withReplayTag(batch.replayOf, () =>
-            sendCapture({
-              kind: 'wheel',
-              fingerprint: buildFingerprint(batch.el, batch.clientX, batch.clientY, batch.el),
-              deltaX: batch.deltaX,
-              deltaY: batch.deltaY,
-              ...buildCaptureMeta(batch.el, batch.clientX, batch.clientY),
-            }),
-          );
+          sendWheelBatch(batch);
         });
       },
       { capture: true, passive: true },
