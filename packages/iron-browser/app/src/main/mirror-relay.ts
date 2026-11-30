@@ -44,6 +44,7 @@ import {
   shouldSuppressSyntheticClick,
   type ToggleStateMap,
 } from '../shared/mirror-core';
+import { INPUT_REPLAY_STEP, planInputReplay } from '../shared/input-replay-plan';
 import { replayKeyId, type ReplayEchoPoint, type ReplayEchoSpec } from '../shared/replay-echo-expectations';
 import type {
   ClippedElementDetail,
@@ -56,7 +57,6 @@ import type {
 export const REPLAY_ECHO_CHANNEL = { begin: 'iron:replay-begin', end: 'iron:replay-end' } as const;
 const OPAQUE_REPLAY_SPEC: ReplayEchoSpec = { any: true };
 const WHEEL_FALLBACK_POINT: ReplayEchoPoint = { x: 100, y: 100 };
-const INPUT_REPLAY_KEYS = [replayKeyId('a', ['control']), 'Backspace', 'Delete'];
 
 function isReplayEcho(rec: Record<string, unknown>): boolean {
   return typeof rec.replayOf === 'string';
@@ -1042,12 +1042,7 @@ export class MirrorRelay {
     }
 
     if (capture.kind === 'input' || capture.kind === 'change') {
-      const replayToken = this.beginPaneReplay(targetWc, {
-        keys: INPUT_REPLAY_KEYS,
-        texts: [capture.insertedText, capture.value].filter((t): t is string => Boolean(t)),
-        scroll: true,
-        scale: targetScale,
-      });
+      const replayToken = this.beginPaneReplay(targetWc, { scroll: true, scale: targetScale });
       try {
         const focused = await this.queryDom(
           targetWc,
@@ -1057,6 +1052,8 @@ export class MirrorRelay {
             replayToken,
             selectValue: capture.value,
             checked: capture.checked,
+            inputOp: capture.inputOp,
+            insertedText: capture.insertedText,
           },
           1500,
           queryMeta,
@@ -1082,31 +1079,10 @@ export class MirrorRelay {
           return;
         }
 
-        const currentVal = focused.currentValue ?? '';
-        if (currentVal === capture.value) return;
-
-        if (
-          capture.inputOp === 'insertText' &&
-          capture.insertedText &&
-          `${currentVal}${capture.insertedText}` === capture.value
-        ) {
-          await this.dispatchTrustedText(targetWc, capture.insertedText);
-        } else if (
-          capture.inputOp === 'deleteContentBackward' &&
-          currentVal.length === capture.value.length + 1 &&
-          currentVal.startsWith(capture.value)
-        ) {
-          await this.dispatchTrustedKey(targetWc, 'Backspace');
-        } else if (capture.inputOp === 'deleteContentForward') {
-          await this.dispatchTrustedKey(targetWc, 'Delete');
-        } else {
-          await this.dispatchTrustedKey(targetWc, 'a', ['control']);
-          if (!canStillDispatch()) return;
-          if (capture.value.length === 0) {
-            await this.dispatchTrustedKey(targetWc, 'Backspace');
-          } else {
-            await this.dispatchTrustedText(targetWc, capture.value);
-          }
+        for (const [index, step] of planInputReplay(focused.currentValue ?? '', capture).entries()) {
+          if (index > 0 && !canStillDispatch()) return;
+          if (step.kind === INPUT_REPLAY_STEP.text) await this.dispatchTrustedText(targetWc, step.text);
+          else await this.dispatchTrustedKey(targetWc, step.key, step.modifiers);
         }
       } finally {
         this.endPaneReplay(targetWc, replayToken);

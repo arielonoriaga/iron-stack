@@ -14,7 +14,7 @@ export interface ReplayEchoSpec {
 
 interface OpenReplay {
   readonly points: ReplayEchoPoint[];
-  readonly keys: ReadonlySet<string>;
+  readonly keys: Set<string>;
   readonly texts: string[];
   readonly scroll: boolean;
   readonly any: boolean;
@@ -94,6 +94,13 @@ export class ReplayEchoExpectations {
     const replay = this.open.get(token);
     if (!replay || replay.points.length >= MAX_POINTS_PER_REPLAY) return;
     replay.points.push(point);
+  }
+
+  addEchoes(token: string, echoes: { readonly keys: readonly string[]; readonly texts: readonly string[] }): void {
+    const replay = this.open.get(token);
+    if (!replay) return;
+    for (const key of echoes.keys) replay.keys.add(key);
+    replay.texts.push(...echoes.texts.slice(0, MAX_TEXTS_PER_REPLAY - replay.texts.length));
   }
 
   end(token: string): void {

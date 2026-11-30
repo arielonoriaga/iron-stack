@@ -661,6 +661,10 @@ describe('mirror-preload replay echo tagging', () => {
   };
   const pinKey = async (env: Awaited<ReturnType<typeof loadPreloadInVm>>, digit: string) =>
     env.dispatchBlinkEvent('keydown', { key: digit, code: 'Digit' + digit, target: env.pinInput }, stopPropagation);
+  const ORDER_NOTE_FINGERPRINT = { tag: 'input', ariaLabel: 'Order note', cssPath: 'input', isCanvas: false, relViewportX: 0, relViewportY: 0 };
+  const answerReplayQuery = (env: Awaited<ReturnType<typeof loadPreloadInVm>>, op: string, args: Record<string, unknown>) => {
+    for (const handler of env.domQueryHandlers) handler({}, { reqId: 'q-' + op, op, args: { fingerprint: ORDER_NOTE_FINGERPRINT, ...args } });
+  };
   const envWithoutDialog = async () => {
     const env = await loadPreloadInVm();
     env.setDialogMode('none');
@@ -703,17 +707,7 @@ describe('mirror-preload replay echo tagging', () => {
   test('the point a replayed resolveTarget returns is registered for that replay', async () => {
     const env = await envWithoutDialog();
     env.emitIpc(REPLAY_BEGIN, { token: 'replay-resolved', spec: {} });
-    for (const handler of env.domQueryHandlers) {
-      handler({}, {
-        reqId: 'q1',
-        op: 'resolveTarget',
-        args: {
-          fingerprint: { tag: 'input', ariaLabel: 'Order note', cssPath: 'input', isCanvas: false, relViewportX: 0, relViewportY: 0 },
-          replayToken: 'replay-resolved',
-          scrollIntoView: false,
-        },
-      });
-    }
+    answerReplayQuery(env, 'resolveTarget', { replayToken: 'replay-resolved', scrollIntoView: false });
     const reply = env.sent.find((s) => s.channel === CHANNEL.domQueryReply)!.payload.result;
     expect(reply.found).toBe(true);
     await clickAt(env, reply.x, reply.y);
@@ -781,6 +775,18 @@ describe('mirror-preload replay echo tagging', () => {
       await env.advanceTime(5);
     }
     expect(capturesOf(env, 'input').map((c) => c.replayOf)).toEqual([undefined, 'replay-text', undefined]);
+  });
+
+  test('a focusInput answered for an insertText replay expects only the inserted text, not Backspace', async () => {
+    const env = await loadPreloadInVm();
+    env.emitIpc(REPLAY_BEGIN, { token: 'replay-insert', spec: {} });
+    answerReplayQuery(env, 'focusInput', { replayToken: 'replay-insert', selectValue: 'c', inputOp: 'insertText', insertedText: 'c' });
+    await env.dispatchBlinkEvent('keydown', { key: 'Backspace', code: 'Backspace', target: env.innerCloseBtn });
+    await env.dispatchBlinkEvent('beforeinput', { data: 'c', inputType: 'insertText', target: env.textInput });
+    await env.dispatchBlinkEvent('input', { data: 'c', inputType: 'insertText', target: env.textInput });
+    await env.advanceTime(5);
+    expect(capturesOf(env, 'keydown').map((c) => [c.key, c.replayOf])).toEqual([['Backspace', undefined]]);
+    expect(capturesOf(env, 'input').map((c) => c.replayOf)).toEqual(['replay-insert']);
   });
 
   test('a held key released by blur keeps the tag of the replay that pressed it', async () => {

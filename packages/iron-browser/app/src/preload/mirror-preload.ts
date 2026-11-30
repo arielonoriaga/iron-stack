@@ -16,6 +16,7 @@ import {
   redactOuterHtml,
   TOGGLE_STATE_ATTRIBUTES,
 } from '../shared/mirror-core';
+import { echoesOfInputReplay, planInputReplay } from '../shared/input-replay-plan';
 import { parseReplayEchoSpec, ReplayEchoExpectations, replayKeyId } from '../shared/replay-echo-expectations';
 import type { ElementFingerprint, MirrorCaptureEvent } from '../shared/types';
 
@@ -23,6 +24,7 @@ let suppressScrollCapture = false;
 
 const REPLAY_SETTLE_QUIET_FRAMES = 2;
 const POINTER_RELEASE_EVENT = 'pointerup';
+const REPLAY_QUERY_OP = { resolveTarget: 'resolveTarget', focusInput: 'focusInput' } as const;
 const REPLAY_SETTLE_MAX_FRAMES = 30;
 const REPLAY_SETTLE_HARD_CAP_MS = 3000;
 const replayEchoes = new ReplayEchoExpectations();
@@ -89,12 +91,43 @@ function settleReplayEcho(token: string): void {
   window.requestAnimationFrame(step);
 }
 
-function registerReplayPoint(token: unknown, result: unknown): void {
-  if (typeof token !== 'string' || !result || typeof result !== 'object') return;
-  const rec = result as { found?: unknown; x?: unknown; y?: unknown };
-  if (rec.found === false || typeof rec.x !== 'number' || typeof rec.y !== 'number') return;
+interface ReplayQueryResult {
+  readonly found?: unknown;
+  readonly x?: unknown;
+  readonly y?: unknown;
+  readonly needsClick?: unknown;
+  readonly handledDirectly?: unknown;
+  readonly currentValue?: unknown;
+}
+
+function registerReplayPoint(token: string, rec: ReplayQueryResult): void {
+  if (typeof rec.x !== 'number' || typeof rec.y !== 'number') return;
   if (!Number.isFinite(rec.x) || !Number.isFinite(rec.y)) return;
   replayEchoes.addPoint(token, { x: rec.x, y: rec.y });
+}
+
+function registerInputReplayEchoes(token: string, args: Record<string, unknown>, rec: ReplayQueryResult): void {
+  if (rec.handledDirectly === true || typeof args.selectValue !== 'string') return;
+  const steps = planInputReplay(typeof rec.currentValue === 'string' ? rec.currentValue : '', {
+    value: args.selectValue,
+    inputOp: typeof args.inputOp === 'string' ? args.inputOp : undefined,
+    insertedText: typeof args.insertedText === 'string' ? args.insertedText : undefined,
+  });
+  replayEchoes.addEchoes(token, echoesOfInputReplay(steps));
+}
+
+function registerReplayEchoes(op: string, args: Record<string, unknown> | undefined, result: unknown): void {
+  const token = args?.replayToken;
+  if (!args || typeof token !== 'string' || !result || typeof result !== 'object') return;
+  const rec = result as ReplayQueryResult;
+  if (rec.found === false) return;
+  if (op === REPLAY_QUERY_OP.resolveTarget) {
+    registerReplayPoint(token, rec);
+    return;
+  }
+  if (op !== REPLAY_QUERY_OP.focusInput) return;
+  if (rec.needsClick === true) registerReplayPoint(token, rec);
+  else registerInputReplayEchoes(token, args, rec);
 }
 
 function setupReplayEchoBridge(): void {
@@ -1950,7 +1983,7 @@ function setupDomQueryBridge(): void {
       },
     ) => {
       const reply = (result: unknown) => {
-        registerReplayPoint(payload.args?.replayToken, result);
+        registerReplayEchoes(payload.op, payload.args, result);
         ipcRenderer.send('iron:dom-query-reply', { reqId: payload.reqId, result });
       };
 

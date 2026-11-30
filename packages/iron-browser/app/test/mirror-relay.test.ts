@@ -1026,7 +1026,7 @@ describe('MirrorRelay M4A security & replication', () => {
     });
     expect(
       await specOf({ kind: 'input', fingerprint: makeButtonFp({ tag: 'input' }), value: 'abc', insertedText: 'c' }),
-    ).toEqual({ keys: ['control+a', 'Backspace', 'Delete'], texts: ['c', 'abc'], scroll: true, scale: 1 });
+    ).toEqual({ scroll: true, scale: 1 });
     expect(await specOf({ kind: 'click', fingerprint: makeButtonFp(), button: 'left', clickCount: 1, modifiers: [] })).toEqual({
       scroll: true,
       scale: 1,
