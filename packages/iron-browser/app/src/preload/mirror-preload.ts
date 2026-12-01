@@ -10,6 +10,7 @@ import {
   extractStableClassTokens,
   extractToggleState,
   INTERACTIVE_TAGS,
+  isInteractiveTarget,
   isOpaqueOrigin,
   mapNormalizedPoint,
   normalizeText,
@@ -344,6 +345,62 @@ function closestAcrossShadow(raw: Element, selector: string): Element | null {
     } else {
       break;
     }
+  }
+  return null;
+}
+
+const CANVAS_TAG = 'canvas';
+
+function isCanvasElement(el: Element): boolean {
+  return getTagName(el) === CANVAS_TAG;
+}
+
+function anotherControlCoversPoint(target: Element, localX: number, localY: number): boolean {
+  const hit = elementFromRootAt(target, localX, localY);
+  return controlCoveringPoint(hit, (node) => node.contains(target) || target.contains(node)) !== null;
+}
+
+function controlCoversViewportPoint(point: { x: number; y: number }): boolean {
+  const hit = inspectElementDeep(point.x, point.y)?.element ?? document.elementFromPoint(point.x, point.y);
+  return controlCoveringPoint(hit, isCanvasElement) !== null;
+}
+
+function pointAtSourceRelativeOffset(fp: ElementFingerprint | undefined, rect: DOMRect): { x: number; y: number } | null {
+  const relX = fp?.elemRelX;
+  const relY = fp?.elemRelY;
+  if (relX === undefined || relY === undefined || !Number.isFinite(relX) || !Number.isFinite(relY)) return null;
+  const clampUnit = (n: number) => Math.min(Math.max(n, 0), 1);
+  return {
+    x: Math.round(rect.left + clampUnit(relX) * rect.width),
+    y: Math.round(rect.top + clampUnit(relY) * rect.height),
+  };
+}
+
+function focusWhenFocusable(el: Element): void {
+  try {
+    (el as HTMLElement).focus?.();
+  } catch {
+    return;
+  }
+}
+
+function pointOutsideOpenDialogNeverPageCenter(): Record<string, unknown> {
+  const outside = findPointOutsideDialogs();
+  if (!outside) return { found: false, tier: 2, x: 0, y: 0, isCanvas: false };
+  return { found: true, tier: 2, x: outside.x, y: outside.y, isCanvas: false, tag: 'overlay-outside' };
+}
+
+function controlCoveringPoint(hit: Element | null, isIntendedTarget: (node: Element) => boolean): Element | null {
+  for (let node = hit; node; node = node.parentElement) {
+    if (isIntendedTarget(node)) return null;
+    const control = {
+      tag: getTagName(node),
+      role: node.getAttribute('role'),
+      testId: node.getAttribute('data-testid'),
+      tabIndex: node.getAttribute('tabindex'),
+      hasHref: node.hasAttribute('href'),
+    };
+    if (isInteractiveTarget(control)) return node;
   }
   return null;
 }
@@ -1302,7 +1359,9 @@ function setupCaptureListeners(): void {
 
     win.addEventListener(
       'blur',
-      () => {
+      (ev) => {
+        const onlyAnElementLostFocus = ev.target !== win;
+        if (onlyAnElementLostFocus) return;
         clearPendingPointerDown();
         if (activeDrag) {
           releaseActiveDrag();
@@ -2006,25 +2065,8 @@ function setupDomQueryBridge(): void {
                 };
               })();
 
-          // If the source click dismissed a modal/dialog (e.g. Kobalte/Radix onPointerDownOutside
-          // unmounting the backdrop so click landed on <body> or an animated portal), click an
-          // uncovered point outside the paired viewport's active dialog. If the paired viewport
-          // has no active dialog (already closed), return found:false instead of falling through
-          // to click document.body / arbitrary page center UI.
           if (fp?.dismissedOverlay) {
-            const outside = findPointOutsideDialogs();
-            if (outside) {
-              reply({
-                found: true,
-                tier: 2,
-                x: outside.x,
-                y: outside.y,
-                isCanvas: false,
-                tag: 'overlay-outside',
-              });
-              return;
-            }
-            reply({ found: false, tier: 2, x: 0, y: 0, isCanvas: false });
+            reply(pointOutsideOpenDialogNeverPageCenter());
             return;
           }
 
@@ -2032,13 +2074,7 @@ function setupDomQueryBridge(): void {
             if (scrollIntoView && !fp?.dismissedOverlay) {
               resolved.element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
             }
-            if (focusTarget) {
-              try {
-                (resolved.element as HTMLElement).focus?.();
-              } catch {
-                // Ignore non-focusable targets.
-              }
-            }
+            if (focusTarget) focusWhenFocusable(resolved.element);
 
             const rect = resolved.element.getBoundingClientRect();
             const offsetX = resolved.rootMeta?.offsetX ?? 0;
@@ -2046,28 +2082,11 @@ function setupDomQueryBridge(): void {
             const isCanvas = getTagName(resolved.element) === 'canvas';
             const isSlider = implicitRole(resolved.element) === 'slider';
 
-            let pt: { x: number; y: number };
-            if (isCanvas) {
-              pt = {
-                x: Math.round(rect.left + rect.width / 2),
-                y: Math.round(rect.top + rect.height / 2),
-              };
-            } else if (
-              (useElementRel || isSlider) &&
-              fp?.elemRelX !== undefined &&
-              fp?.elemRelY !== undefined &&
-              Number.isFinite(fp.elemRelX) &&
-              Number.isFinite(fp.elemRelY)
-            ) {
-              const cx = Math.min(Math.max(fp.elemRelX, 0), 1);
-              const cy = Math.min(Math.max(fp.elemRelY, 0), 1);
-              pt = {
-                x: Math.round(rect.left + cx * rect.width),
-                y: Math.round(rect.top + cy * rect.height),
-              };
-            } else {
-              pt = findClickablePoint(resolved.element, rect, fp);
-            }
+            const sourceRelative = !isCanvas && (useElementRel || isSlider) ? pointAtSourceRelativeOffset(fp, rect) : null;
+            const pointMappedFromSource = isCanvas || sourceRelative !== null;
+            const pt = isCanvas
+              ? { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) }
+              : (sourceRelative ?? findClickablePoint(resolved.element, rect, fp));
 
             let x = pt.x + offsetX;
             let y = pt.y + offsetY;
@@ -2083,6 +2102,11 @@ function setupDomQueryBridge(): void {
                 x = mapped.x;
                 y = mapped.y;
               }
+            }
+
+            if (pointMappedFromSource && anotherControlCoversPoint(resolved.element, x - offsetX, y - offsetY)) {
+              reply({ found: false, covered: true, tier: resolved.tier, x: 0, y: 0, isCanvas, tag: getTagName(resolved.element) });
+              return;
             }
 
             reply({
@@ -2110,6 +2134,10 @@ function setupDomQueryBridge(): void {
               width: window.innerWidth,
               height: window.innerHeight,
             });
+            if (fallback && controlCoversViewportPoint(fallback)) {
+              reply({ found: false, covered: true, tier: 3, x: 0, y: 0, isCanvas: true, tag: fp.tag });
+              return;
+            }
             reply({
               found: Boolean(fallback),
               tier: 3,

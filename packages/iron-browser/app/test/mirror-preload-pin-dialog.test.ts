@@ -4,6 +4,8 @@ import vm from 'node:vm';
 
 type IpcHandler = (ev: unknown, payload: any) => void;
 
+const STAGE_SELECTOR = '#stage';
+
 function addIpcHandler(handlers: Map<string, IpcHandler[]>, channel: string, handler: IpcHandler): void {
   handlers.set(channel, [...(handlers.get(channel) ?? []), handler]);
 }
@@ -135,15 +137,30 @@ async function loadPreloadInVm() {
   });
   dialogCard.parentElement = backdrop;
 
+  const stageCanvas = makeElement({
+    tag: 'canvas',
+    attrs: { id: 'stage' },
+    rect: { left: 0, top: 0, width: 1280, height: 720 },
+  });
+
+  const numberButton = makeElement({
+    tag: 'button',
+    attrs: { 'aria-label': 'Número 3' },
+    rect: { left: 300, top: 340, width: 40, height: 40 },
+  });
+
   const fakeBody = makeElement({
     tag: 'body',
     rect: { left: 0, top: 0, width: 1280, height: 720 },
-    children: [pinInput, textInput, countrySelect, backdrop, nativeDialog],
+    children: [pinInput, textInput, countrySelect, backdrop, nativeDialog, stageCanvas, numberButton],
   });
+  stageCanvas.parentElement = fakeBody;
+  numberButton.parentElement = fakeBody;
   backdrop.parentElement = fakeBody;
   nativeDialog.parentElement = fakeBody;
 
   let activeDialogMode: 'none' | 'kobalte' | 'native' = 'kobalte';
+  let topmostAtPoint: ((x: number, y: number) => any) | null = null;
   let querySelectorAllCount = 0;
   const fakeDocument: any = {
     nodeType: 9,
@@ -164,10 +181,12 @@ async function loadPreloadInVm() {
       if (sel.includes('aria-label="PIN"')) return [pinInput];
       if (sel.includes('aria-label="Order note"')) return [textInput];
       if (sel === 'body') return [fakeBody];
+      if (sel === STAGE_SELECTOR) return [stageCanvas];
       if (sel.includes('aria-label="Close"')) return activeDialogMode === 'kobalte' ? [innerCloseBtn] : [];
       return [];
     },
     elementFromPoint: (x: number, y: number) => {
+      if (topmostAtPoint) return topmostAtPoint(x, y);
       if (activeDialogMode === 'kobalte') {
         if (x >= 100 && x <= 400 && y >= 100 && y <= 300) return dialogCard;
         return backdrop;
@@ -188,6 +207,8 @@ async function loadPreloadInVm() {
     innerCloseBtn,
     backdrop,
     nativeDialog,
+    stageCanvas,
+    numberButton,
   ]) {
     el.ownerDocument = fakeDocument;
   }
@@ -350,6 +371,12 @@ async function loadPreloadInVm() {
     backdrop,
     fakeBody,
     fakeDocument,
+    fakeWindow,
+    stageCanvas,
+    numberButton,
+    setTopmostAtPoint: (hit: ((x: number, y: number) => any) | null) => {
+      topmostAtPoint = hit;
+    },
     getQuerySelectorAllCount: () => querySelectorAllCount,
     resetQuerySelectorAllCount: () => {
       querySelectorAllCount = 0;
@@ -832,5 +859,64 @@ describe('mirror-preload replay echo tagging', () => {
     await env.advanceTime(3000);
     await clickAt(env, 50, 60);
     expect(capturesOf(env, 'click').at(-1)!.replayOf).toBeUndefined();
+  });
+});
+
+describe('mirror-preload replay onto a canvas whose mapped point lands on another control', () => {
+  type Env = Awaited<ReturnType<typeof loadPreloadInVm>>;
+  const STAGE_FINGERPRINT = { tag: 'canvas', id: 'stage', cssPath: 'canvas#stage', isCanvas: true, normalizedX: 0.25, normalizedY: 0.5, relViewportX: 0.25, relViewportY: 0.5 };
+  const MISSING_CANVAS_FINGERPRINT = { tag: 'canvas', id: 'gone', cssPath: 'canvas#gone', isCanvas: true, relViewportX: 0.25, relViewportY: 0.5 };
+  const CHANNEL = { domQueryReply: 'iron:dom-query-reply', capture: 'iron:mirror-capture' } as const;
+  const QUERY_ID = 'q-canvas';
+  const resolveTarget = (env: Env, fingerprint: Record<string, unknown>) => {
+    env.sent.length = 0;
+    for (const handler of env.domQueryHandlers) handler({}, { reqId: QUERY_ID, op: 'resolveTarget', args: { fingerprint, scrollIntoView: false } });
+    return env.sent.find((s) => s.channel === CHANNEL.domQueryReply && s.payload.reqId === QUERY_ID)?.payload.result;
+  };
+  const envWithStage = async () => {
+    const env = await loadPreloadInVm();
+    env.setDialogMode('none');
+    return env;
+  };
+  const captureKinds = (env: Env) => env.sent.filter((s) => s.channel === CHANNEL.capture).map((s) => s.payload.kind);
+
+  test('a canvas point that lands on a different control is reported covered instead of clicked', async () => {
+    const env = await envWithStage();
+    env.setTopmostAtPoint(() => env.numberButton);
+    expect(resolveTarget(env, STAGE_FINGERPRINT)).toMatchObject({ found: false, covered: true });
+  });
+
+  test('a canvas point that lands on the canvas itself still resolves to the mapped point', async () => {
+    const env = await envWithStage();
+    env.setTopmostAtPoint(() => env.stageCanvas);
+    expect(resolveTarget(env, STAGE_FINGERPRINT)).toMatchObject({ found: true, x: 320, y: 360 });
+  });
+
+  test('the viewport fallback for a canvas that is not found refuses a covering control but keeps plain page points', async () => {
+    const env = await envWithStage();
+    env.setTopmostAtPoint(() => env.numberButton);
+    expect(resolveTarget(env, MISSING_CANVAS_FINGERPRINT)).toMatchObject({ found: false, covered: true });
+    env.setTopmostAtPoint(() => env.fakeBody);
+    expect(resolveTarget(env, MISSING_CANVAS_FINGERPRINT)).toMatchObject({ found: true, tier: 3, x: 320, y: 360 });
+  });
+
+  test('an element losing focus during a canvas press does not end the drag, so its click is not sent again', async () => {
+    const env = await envWithStage();
+    env.sent.length = 0;
+    const press = { button: 0, pointerId: 1, pointerType: 'mouse', clientX: 320, clientY: 360, target: env.stageCanvas };
+    await env.dispatchBlinkEvent('pointerdown', press);
+    await env.dispatchBlinkEvent('blur', { target: env.numberButton });
+    await env.dispatchBlinkEvent('pointerup', press);
+    await env.dispatchBlinkEvent('click', { ...press, detail: 1 });
+    await env.advanceTime(5);
+    expect(captureKinds(env)).toEqual(['pointerdown', 'pointerup']);
+  });
+
+  test('the window losing focus during a canvas press still releases the drag', async () => {
+    const env = await envWithStage();
+    env.sent.length = 0;
+    await env.dispatchBlinkEvent('pointerdown', { button: 0, pointerId: 1, pointerType: 'mouse', clientX: 320, clientY: 360, target: env.stageCanvas });
+    await env.dispatchBlinkEvent('blur', { target: env.fakeWindow });
+    expect(captureKinds(env)).toEqual(['pointerdown', 'pointerup']);
   });
 });

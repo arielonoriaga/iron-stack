@@ -58,6 +58,10 @@ export const REPLAY_ECHO_CHANNEL = { begin: 'iron:replay-begin', end: 'iron:repl
 const OPAQUE_REPLAY_SPEC: ReplayEchoSpec = { any: true };
 const WHEEL_FALLBACK_POINT: ReplayEchoPoint = { x: 100, y: 100 };
 
+function unresolvedTargetReason(kind: string, target: DomQueryResult): string {
+  return `${kind}:${target.covered ? 'target-covered' : 'target-not-found'}`;
+}
+
 function isReplayEcho(rec: Record<string, unknown>): boolean {
   return typeof rec.replayOf === 'string';
 }
@@ -75,6 +79,7 @@ export type DomQueryOp =
 
 export interface DomQueryResult {
   found?: boolean;
+  covered?: boolean;
   tier?: 2 | 3;
   x?: number;
   y?: number;
@@ -1224,7 +1229,7 @@ export class MirrorRelay {
         );
         if (!canStillDispatch()) return;
         if (!target.found || target.x === undefined || target.y === undefined) {
-          this.emitMiss(tabId, capture.fingerprint, 'pointerdown:target-not-found', ctx?.senderWc);
+          this.emitMiss(tabId, capture.fingerprint, unresolvedTargetReason(capture.kind, target), ctx?.senderWc);
           return;
         }
         this.activeDrags.set(dragKey, {
@@ -1382,7 +1387,7 @@ export class MirrorRelay {
         );
         if (!canStillDispatch()) return;
         if (!target.found || target.x === undefined || target.y === undefined) {
-          this.emitMiss(tabId, capture.fingerprint, 'click:target-not-found', ctx?.senderWc);
+          this.emitMiss(tabId, capture.fingerprint, unresolvedTargetReason(capture.kind, target), ctx?.senderWc);
           return;
         }
 

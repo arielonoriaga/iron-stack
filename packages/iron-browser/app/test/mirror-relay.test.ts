@@ -4,6 +4,7 @@ import type { IpcMainEvent, WebContents } from 'electron';
 import {
   MirrorRelay,
   REPLAY_ECHO_CHANNEL,
+  type DomQueryResult,
   type IpcMainLike,
   type MirrorViewportLookup,
 } from '../src/main/mirror-relay';
@@ -674,6 +675,12 @@ describe('MirrorRelay M4A security & replication', () => {
       },
       () => 77_000,
     );
+    const clickResolvedAs = async (fingerprint: ReturnType<typeof makeButtonFp>, result: DomQueryResult) => {
+      ipc.emit('iron:mirror-capture', makeIpcEvent(portrait), { kind: 'click', fingerprint, button: 'left', clickCount: 1, modifiers: [] } satisfies MirrorCaptureEvent);
+      await flushMicrotasks();
+      ipc.emit('iron:dom-query-reply', makeIpcEvent(landscape), { reqId: landscape.sentQueries.at(-1)!.reqId, result });
+      await flushMicrotasks();
+    };
 
     // 1. Blank spacer div click fails to resolve -> must NOT emit Mirror Miss.
     ipc.emit('iron:mirror-capture', makeIpcEvent(portrait), {
@@ -715,21 +722,7 @@ describe('MirrorRelay M4A security & replication', () => {
     expect(misses.length).toBe(0);
 
     // 3. Unresolved click on interactive button -> emits sanitized <=32 char label & redacted URL.
-    ipc.emit('iron:mirror-capture', makeIpcEvent(portrait), {
-      kind: 'click',
-      fingerprint: makeButtonFp({
-        ariaLabel: '\u0007\u202eSubmit\u200b   Order   Button With Extra Long Text',
-      }),
-      button: 'left',
-      clickCount: 1,
-      modifiers: [],
-    } satisfies MirrorCaptureEvent);
-    await flushMicrotasks();
-    ipc.emit('iron:dom-query-reply', makeIpcEvent(landscape), {
-      reqId: landscape.sentQueries[2]!.reqId,
-      result: { found: false },
-    });
-    await flushMicrotasks();
+    await clickResolvedAs(makeButtonFp({ ariaLabel: '\u0007\u202eSubmit\u200b   Order   Button With Extra Long Text' }), { found: false });
 
     expect(misses.length).toBe(1);
     const miss = misses[0]!;
@@ -741,6 +734,9 @@ describe('MirrorRelay M4A security & replication', () => {
     expect(miss.info.url).toBe('https://app.test/page/password');
     expect(miss.info.url).not.toContain('secret123');
     expect(miss.info.url).not.toContain('access_token');
+
+    await clickResolvedAs(makeButtonFp(), { found: false, covered: true });
+    expect(misses.map((m) => m.info.reason)).toEqual(['click:target-not-found', 'click:target-covered']);
 
     // 4. dispose() clears listeners and resolves pending queries cleanly.
     const pendingPromise = relay.queryDom(landscape as unknown as WebContents, 'resolveTarget', {});
