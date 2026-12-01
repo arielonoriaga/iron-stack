@@ -149,13 +149,23 @@ async function loadPreloadInVm() {
     rect: { left: 300, top: 340, width: 40, height: 40 },
   });
 
+  const decorativeDiv = makeElement({ tag: 'div', rect: { left: 300, top: 340, width: 40, height: 40 } });
+  const testIdSection = makeElement({
+    tag: 'section',
+    attrs: { 'data-testid': 'game-hud', tabindex: '0' },
+    rect: { left: 0, top: 0, width: 1280, height: 720 },
+    children: [decorativeDiv],
+  });
+  decorativeDiv.parentElement = testIdSection;
+
   const fakeBody = makeElement({
     tag: 'body',
     rect: { left: 0, top: 0, width: 1280, height: 720 },
-    children: [pinInput, textInput, countrySelect, backdrop, nativeDialog, stageCanvas, numberButton],
+    children: [pinInput, textInput, countrySelect, backdrop, nativeDialog, stageCanvas, numberButton, testIdSection],
   });
   stageCanvas.parentElement = fakeBody;
   numberButton.parentElement = fakeBody;
+  testIdSection.parentElement = fakeBody;
   backdrop.parentElement = fakeBody;
   nativeDialog.parentElement = fakeBody;
 
@@ -209,6 +219,8 @@ async function loadPreloadInVm() {
     nativeDialog,
     stageCanvas,
     numberButton,
+    testIdSection,
+    decorativeDiv,
   ]) {
     el.ownerDocument = fakeDocument;
   }
@@ -374,6 +386,7 @@ async function loadPreloadInVm() {
     fakeWindow,
     stageCanvas,
     numberButton,
+    decorativeDiv,
     setTopmostAtPoint: (hit: ((x: number, y: number) => any) | null) => {
       topmostAtPoint = hit;
     },
@@ -868,9 +881,9 @@ describe('mirror-preload replay onto a canvas whose mapped point lands on anothe
   const MISSING_CANVAS_FINGERPRINT = { tag: 'canvas', id: 'gone', cssPath: 'canvas#gone', isCanvas: true, relViewportX: 0.25, relViewportY: 0.5 };
   const CHANNEL = { domQueryReply: 'iron:dom-query-reply', capture: 'iron:mirror-capture' } as const;
   const QUERY_ID = 'q-canvas';
-  const resolveTarget = (env: Env, fingerprint: Record<string, unknown>) => {
+  const resolveTarget = (env: Env, fingerprint: Record<string, unknown>, extraArgs: Record<string, unknown> = { rejectCoveredPoint: true }) => {
     env.sent.length = 0;
-    for (const handler of env.domQueryHandlers) handler({}, { reqId: QUERY_ID, op: 'resolveTarget', args: { fingerprint, scrollIntoView: false } });
+    for (const handler of env.domQueryHandlers) handler({}, { reqId: QUERY_ID, op: 'resolveTarget', args: { fingerprint, scrollIntoView: false, ...extraArgs } });
     return env.sent.find((s) => s.channel === CHANNEL.domQueryReply && s.payload.reqId === QUERY_ID)?.payload.result;
   };
   const envWithStage = async () => {
@@ -886,6 +899,12 @@ describe('mirror-preload replay onto a canvas whose mapped point lands on anothe
     expect(resolveTarget(env, STAGE_FINGERPRINT)).toMatchObject({ found: false, covered: true });
   });
 
+  test('a key, wheel or hover replay onto a covered canvas still resolves, only pointer presses refuse it', async () => {
+    const env = await envWithStage();
+    env.setTopmostAtPoint(() => env.numberButton);
+    expect(resolveTarget(env, STAGE_FINGERPRINT, { focusTarget: true })).toMatchObject({ found: true, x: 320, y: 360 });
+  });
+
   test('a canvas point that lands on the canvas itself still resolves to the mapped point', async () => {
     const env = await envWithStage();
     env.setTopmostAtPoint(() => env.stageCanvas);
@@ -897,6 +916,8 @@ describe('mirror-preload replay onto a canvas whose mapped point lands on anothe
     env.setTopmostAtPoint(() => env.numberButton);
     expect(resolveTarget(env, MISSING_CANVAS_FINGERPRINT)).toMatchObject({ found: false, covered: true });
     env.setTopmostAtPoint(() => env.fakeBody);
+    expect(resolveTarget(env, MISSING_CANVAS_FINGERPRINT)).toMatchObject({ found: true, tier: 3, x: 320, y: 360 });
+    env.setTopmostAtPoint(() => env.decorativeDiv);
     expect(resolveTarget(env, MISSING_CANVAS_FINGERPRINT)).toMatchObject({ found: true, tier: 3, x: 320, y: 360 });
   });
 

@@ -390,17 +390,15 @@ function pointOutsideOpenDialogNeverPageCenter(): Record<string, unknown> {
   return { found: true, tier: 2, x: outside.x, y: outside.y, isCanvas: false, tag: 'overlay-outside' };
 }
 
+function isCoveringControl(node: Element): boolean {
+  if (isCanvasElement(node)) return false;
+  return isInteractiveTarget({ tag: getTagName(node), role: node.getAttribute('role'), hasHref: node.hasAttribute('href') });
+}
+
 function controlCoveringPoint(hit: Element | null, isIntendedTarget: (node: Element) => boolean): Element | null {
   for (let node = hit; node; node = node.parentElement) {
     if (isIntendedTarget(node)) return null;
-    const control = {
-      tag: getTagName(node),
-      role: node.getAttribute('role'),
-      testId: node.getAttribute('data-testid'),
-      tabIndex: node.getAttribute('tabindex'),
-      hasHref: node.hasAttribute('href'),
-    };
-    if (isInteractiveTarget(control)) return node;
+    if (isCoveringControl(node)) return node;
   }
   return null;
 }
@@ -2053,6 +2051,7 @@ function setupDomQueryBridge(): void {
           const scrollIntoView = payload.args.scrollIntoView !== false;
           const focusTarget = payload.args.focusTarget === true;
           const useElementRel = payload.args.useElementRel === true;
+          const rejectCoveredPoint = payload.args.rejectCoveredPoint === true;
 
           const resolved = fp
             ? resolveElementFromFingerprint(fp, selector)
@@ -2104,7 +2103,7 @@ function setupDomQueryBridge(): void {
               }
             }
 
-            if (pointMappedFromSource && anotherControlCoversPoint(resolved.element, x - offsetX, y - offsetY)) {
+            if (rejectCoveredPoint && pointMappedFromSource && anotherControlCoversPoint(resolved.element, x - offsetX, y - offsetY)) {
               reply({ found: false, covered: true, tier: resolved.tier, x: 0, y: 0, isCanvas, tag: getTagName(resolved.element) });
               return;
             }
@@ -2134,7 +2133,7 @@ function setupDomQueryBridge(): void {
               width: window.innerWidth,
               height: window.innerHeight,
             });
-            if (fallback && controlCoversViewportPoint(fallback)) {
+            if (rejectCoveredPoint && fallback && controlCoversViewportPoint(fallback)) {
               reply({ found: false, covered: true, tier: 3, x: 0, y: 0, isCanvas: true, tag: fp.tag });
               return;
             }

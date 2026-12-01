@@ -1223,6 +1223,7 @@ export class MirrorRelay {
             replayToken,
             scrollIntoView: false,
             useElementRel: true,
+            rejectCoveredPoint: true,
           },
           1500,
           queryMeta,
@@ -1381,6 +1382,7 @@ export class MirrorRelay {
           {
             fingerprint: capture.fingerprint,
             replayToken,
+            rejectCoveredPoint: true,
           },
           1500,
           queryMeta,

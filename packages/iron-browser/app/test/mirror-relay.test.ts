@@ -736,6 +736,7 @@ describe('MirrorRelay M4A security & replication', () => {
     expect(miss.info.url).not.toContain('access_token');
 
     await clickResolvedAs(makeButtonFp(), { found: false, covered: true });
+    expect(landscape.sentQueries.at(-1)!.args.rejectCoveredPoint).toBe(true);
     expect(misses.map((m) => m.info.reason)).toEqual(['click:target-not-found', 'click:target-covered']);
 
     // 4. dispose() clears listeners and resolves pending queries cleanly.
