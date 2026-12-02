@@ -7,6 +7,8 @@ export const SEVERITIES: Severity[] = ['critical', 'major', 'minor', 'nit'];
 const SEVERITY_LABEL: Record<Severity, string> = { critical: 'Critical', major: 'Major', minor: 'Minor', nit: 'Nit' };
 const MARKER = 'iron-pr-review';
 const MAX_INLINE = 30;
+const DELETED_FILE = '+++ /dev/null';
+const OWN_THREAD = 'iron';
 const TICK = '\x60';
 const FENCE = TICK.repeat(3);
 
@@ -32,7 +34,7 @@ export function validLines(diff: string): ValidLines {
   let line = 0;
   for (const raw of diff.split('\n')) {
     if (raw.startsWith('+++ ')) {
-      file = raw === '+++ /dev/null' ? null : raw.slice(4).replace(/^b\//, '');
+      file = raw === DELETED_FILE ? null : raw.slice(4).replace(/^b\//, '');
       if (file) out[file] ??= [];
       continue;
     }
@@ -129,68 +131,100 @@ async function prContext(pr: string, outDir: string) {
 
 interface ToolFinding { tool: string; file: string; line: number; rule: string; message: string; severity: string; inDiff: boolean }
 
+interface ScanEnv {
+  ctx: { baseRefOid: string; headRefOid: string; validLines: ValidLines };
+  outDir: string;
+  add: (tool: string, file: string, line: number, rule: string, message: string, severity: string) => void;
+}
+
+interface ToolSpec {
+  name: string;
+  skipReason: string;
+  targets: (files: string[]) => string[] | typeof WHOLE_REPO;
+  run: (env: ScanEnv, targets: string[]) => Promise<string | void>;
+}
+
+const WHOLE_REPO = 'whole-repo' as const;
+const SOURCE_FILE = /\.(ts|tsx|js|jsx|py|go|rs|rb|java|php|sh)$/;
+const LOCKFILE = /(^|\/)(bun\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|uv\.lock|poetry\.lock|go\.sum|Gemfile\.lock)$/;
+const SEMGREP_TIMEOUT_MS = 600_000;
+
+const TOOLS: ToolSpec[] = [
+  {
+    name: 'semgrep',
+    skipReason: 'no source files',
+    targets: (files) => files.filter((f) => SOURCE_FILE.test(f)),
+    run: async (env, targets) => {
+      const r = await sh(['semgrep', 'scan', '--config', 'p/default', '--metrics', 'off', '--json', '--quiet', ...targets], { allowFail: true, timeoutMs: SEMGREP_TIMEOUT_MS });
+      for (const x of JSON.parse(r.stdout).results ?? []) env.add('semgrep', x.path, x.start.line, x.check_id, x.extra.message, x.extra.severity);
+    },
+  },
+  {
+    name: 'gitleaks',
+    skipReason: '',
+    targets: () => WHOLE_REPO,
+    run: async (env) => {
+      const report = join(env.outDir, 'gitleaks.json');
+      await sh(['gitleaks', 'git', '--no-banner', '--log-opts', env.ctx.baseRefOid + '..' + env.ctx.headRefOid, '--report-format', 'json', '--report-path', report], { allowFail: true });
+      for (const x of JSON.parse(readFileSync(report, 'utf8')) ?? []) env.add('gitleaks', x.File, x.StartLine, x.RuleID, x.Description, 'ERROR');
+    },
+  },
+  {
+    name: 'osv-scanner',
+    skipReason: 'no lockfile changed',
+    targets: (files) => files.filter((f) => LOCKFILE.test(f)),
+    run: async (env, targets) => {
+      const r = await sh(['osv-scanner', 'scan', 'source', '--format', 'json', ...targets.flatMap((l) => ['-L', l])], { allowFail: true });
+      for (const res of JSON.parse(r.stdout).results ?? []) for (const p of res.packages ?? []) for (const v of p.vulnerabilities ?? [])
+        env.add('osv-scanner', res.source.path, 1, v.id, p.package.name + '@' + p.package.version + ': ' + (v.summary ?? ''), 'WARNING');
+    },
+  },
+  {
+    name: 'shellcheck',
+    skipReason: 'no shell files',
+    targets: (files) => files.filter((f) => f.endsWith('.sh')),
+    run: async (env, targets) => {
+      const r = await sh(['shellcheck', '-f', 'json', ...targets], { allowFail: true });
+      for (const x of JSON.parse(r.stdout || '[]')) env.add('shellcheck', x.file, x.line, 'SC' + x.code, x.message, x.level);
+    },
+  },
+  {
+    name: 'entropy',
+    skipReason: '',
+    targets: () => WHOLE_REPO,
+    run: async (env) => {
+      const r = await sh(['entropy', 'check', '--base', env.ctx.baseRefOid], { allowFail: true });
+      writeFileSync(join(env.outDir, 'entropy.txt'), r.stdout + r.stderr);
+      return 'ok (exit ' + r.code + ', see entropy.txt)';
+    },
+  },
+];
+
+async function runTool(spec: ToolSpec, env: ScanEnv, files: string[]): Promise<string> {
+  const targets = spec.targets(files);
+  if (targets !== WHOLE_REPO && targets.length === 0) return 'skipped: ' + spec.skipReason;
+  if (!(await available(spec.name))) return 'unavailable';
+  try {
+    return (await spec.run(env, targets === WHOLE_REPO ? [] : targets)) ?? 'ok';
+  } catch (e) {
+    return 'failed: ' + String((e as Error).message ?? e).slice(0, 200);
+  }
+}
+
 async function scan(pr: string, outDir: string) {
   const ctx = JSON.parse(readFileSync(join(outDir, 'context.json'), 'utf8'));
   const head = (await sh(['git', 'rev-parse', 'HEAD'])).stdout.trim();
   if (head !== ctx.headRefOid) throw new Error('checkout is at ' + head + ', PR head is ' + ctx.headRefOid + ': scan the pinned state');
   const files: string[] = ctx.files.filter((f: string) => existsSync(f));
-  const inDiff = (file: string, line: number) => Boolean(ctx.validLines[file]?.includes(line));
   const found: ToolFinding[] = [];
+  const env: ScanEnv = {
+    ctx, outDir,
+    add: (tool, file, line, rule, message, severity) =>
+      found.push({ tool, file, line, rule, message: message.slice(0, 400), severity, inDiff: Boolean(ctx.validLines[file]?.includes(line)) }),
+  };
   const ran: Record<string, string> = {};
-  const add = (tool: string, file: string, line: number, rule: string, message: string, severity: string) =>
-    found.push({ tool, file, line, rule, message: message.slice(0, 400), severity, inDiff: inDiff(file, line) });
-
-  const code = files.filter((f) => /\.(ts|tsx|js|jsx|py|go|rs|rb|java|php|sh)$/.test(f));
-  if (!code.length) ran.semgrep = 'skipped: no source files';
-  else if (!(await available('semgrep'))) ran.semgrep = 'unavailable';
-  else {
-    const r = await sh(['semgrep', 'scan', '--config', 'p/default', '--metrics', 'off', '--json', '--quiet', ...code], { allowFail: true, timeoutMs: 600_000 });
-    try {
-      for (const x of JSON.parse(r.stdout).results ?? []) add('semgrep', x.path, x.start.line, x.check_id, x.extra.message, x.extra.severity);
-      ran.semgrep = 'ok';
-    } catch { ran.semgrep = 'failed: ' + r.stderr.slice(0, 200); }
-  }
-
-  if (!(await available('gitleaks'))) ran.gitleaks = 'unavailable';
-  else {
-    const report = join(outDir, 'gitleaks.json');
-    const r = await sh(['gitleaks', 'git', '--no-banner', '--log-opts', ctx.baseRefOid + '..' + ctx.headRefOid, '--report-format', 'json', '--report-path', report], { allowFail: true });
-    if (existsSync(report)) {
-      for (const x of JSON.parse(readFileSync(report, 'utf8')) ?? []) add('gitleaks', x.File, x.StartLine, x.RuleID, x.Description, 'ERROR');
-      ran.gitleaks = 'ok';
-    } else ran.gitleaks = 'failed: ' + r.stderr.slice(0, 200);
-  }
-
-  const lockfiles = files.filter((f) => /(^|\/)(bun\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|uv\.lock|poetry\.lock|go\.sum|Gemfile\.lock)$/.test(f));
-  if (!lockfiles.length) ran['osv-scanner'] = 'skipped: no lockfile changed';
-  else if (!(await available('osv-scanner'))) ran['osv-scanner'] = 'unavailable';
-  else {
-    const r = await sh(['osv-scanner', 'scan', 'source', '--format', 'json', ...lockfiles.flatMap((l) => ['-L', l])], { allowFail: true });
-    try {
-      for (const res of JSON.parse(r.stdout).results ?? []) for (const p of res.packages ?? []) for (const v of p.vulnerabilities ?? [])
-        add('osv-scanner', res.source.path, 1, v.id, p.package.name + '@' + p.package.version + ': ' + (v.summary ?? ''), 'WARNING');
-      ran['osv-scanner'] = 'ok';
-    } catch { ran['osv-scanner'] = 'failed: ' + r.stderr.slice(0, 200); }
-  }
-
-  const shells = files.filter((f) => f.endsWith('.sh'));
-  if (!shells.length) ran.shellcheck = 'skipped: no shell files';
-  else if (!(await available('shellcheck'))) ran.shellcheck = 'unavailable';
-  else {
-    const r = await sh(['shellcheck', '-f', 'json', ...shells], { allowFail: true });
-    for (const x of JSON.parse(r.stdout || '[]')) add('shellcheck', x.file, x.line, 'SC' + x.code, x.message, x.level);
-    ran.shellcheck = 'ok';
-  }
-
-  if (!(await available('entropy'))) ran.entropy = 'unavailable';
-  else {
-    const r = await sh(['entropy', 'check', '--base', ctx.baseRefOid], { allowFail: true });
-    writeFileSync(join(outDir, 'entropy.txt'), r.stdout + r.stderr);
-    ran.entropy = 'ok (exit ' + r.code + ', see entropy.txt)';
-  }
-
-  const result = { head, ran, findings: found };
-  writeFileSync(join(outDir, 'scan.json'), JSON.stringify(result, null, 2));
+  for (const spec of TOOLS) ran[spec.name] = await runTool(spec, env, files);
+  writeFileSync(join(outDir, 'scan.json'), JSON.stringify({ head, ran, findings: found }, null, 2));
   return { head, ran, total: found.length, inDiff: found.filter((f) => f.inDiff).length };
 }
 
@@ -224,7 +258,7 @@ async function harvest(pr: string) {
       const marker = new RegExp(MARKER + ':(\\S+) class=(\\S+)').exec(root.body);
       const replies = comments.filter((c) => c.inReplyTo === root.id).map((c) => ({ author: c.author, body: c.body.slice(0, 1500) }));
       return {
-        source: marker ? 'iron' : root.author,
+        source: marker ? OWN_THREAD : root.author,
         findingId: marker?.[1] ?? null,
         class: marker?.[2]?.replace(/_/g, ' ') ?? null,
         path: root.path, line: root.line,
@@ -232,7 +266,7 @@ async function harvest(pr: string) {
         reactions: root.reactions, replies,
       };
     })
-    .filter((t) => t.source !== 'iron' || t.replies.length > 0 || Object.keys(t.reactions).length > 0);
+    .filter((t) => t.source !== OWN_THREAD || t.replies.length > 0 || Object.keys(t.reactions).length > 0);
 }
 
 async function reply(pr: string, repliesPath: string, go: boolean) {
