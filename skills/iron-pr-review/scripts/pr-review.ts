@@ -116,6 +116,14 @@ async function sh(cmd: string[], opts: { cwd?: string; allowFail?: boolean; okCo
   return { stdout, stderr, code };
 }
 
+function parseToolJson(tool: string, r: { stdout: string; stderr: string }) {
+  try {
+    return JSON.parse(r.stdout);
+  } catch {
+    throw new Error(tool + ' printed no JSON: ' + (r.stderr || r.stdout).trim().slice(0, 200));
+  }
+}
+
 const available = async (bin: string) => (await sh(['sh', '-c', 'command -v ' + bin], { allowFail: true })).code === 0;
 
 async function prContext(pr: string, outDir: string) {
@@ -159,7 +167,7 @@ const TOOLS: ToolSpec[] = [
     targets: (files) => files.filter((f) => SOURCE_FILE.test(f)),
     run: async (env, targets) => {
       const r = await sh(['semgrep', 'scan', '--config', 'p/default', '--metrics', 'off', '--json', '--quiet', ...targets], { okCodes: FOUND_OR_CLEAN, timeoutMs: SEMGREP_TIMEOUT_MS });
-      const out = JSON.parse(r.stdout);
+      const out = parseToolJson('semgrep', r);
       for (const x of out.results ?? []) env.add('semgrep', x.path, x.start.line, x.check_id, x.extra.message, x.extra.severity);
       if (out.errors?.length) return 'partial: ' + out.errors.length + ' semgrep errors';
     },
@@ -181,7 +189,7 @@ const TOOLS: ToolSpec[] = [
     targets: (files) => files.filter((f) => LOCKFILE.test(f)),
     run: async (env, targets) => {
       const r = await sh(['osv-scanner', 'scan', 'source', '--format', 'json', ...targets.flatMap((l) => ['-L', l])], { okCodes: FOUND_OR_CLEAN });
-      for (const res of JSON.parse(r.stdout).results ?? []) for (const p of res.packages ?? []) for (const v of p.vulnerabilities ?? [])
+      for (const res of parseToolJson('osv-scanner', r).results ?? []) for (const p of res.packages ?? []) for (const v of p.vulnerabilities ?? [])
         env.add('osv-scanner', res.source.path, 1, v.id, p.package.name + '@' + p.package.version + ': ' + (v.summary ?? ''), 'WARNING');
     },
   },
@@ -191,7 +199,7 @@ const TOOLS: ToolSpec[] = [
     targets: (files) => files.filter((f) => f.endsWith('.sh')),
     run: async (env, targets) => {
       const r = await sh(['shellcheck', '-f', 'json', ...targets], { okCodes: FOUND_OR_CLEAN });
-      for (const x of JSON.parse(r.stdout)) env.add('shellcheck', x.file, x.line, 'SC' + x.code, x.message, x.level);
+      for (const x of parseToolJson('shellcheck', r)) env.add('shellcheck', x.file, x.line, 'SC' + x.code, x.message, x.level);
     },
   },
   {
