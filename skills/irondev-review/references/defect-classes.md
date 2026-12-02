@@ -23,7 +23,7 @@ Distilled from external review findings (CodeRabbit + iron reviews) that were re
 
 ## Payment providers and OAuth
 
-- **Disconnect only on per-account revocation.** Token-refresh failures revoke one account only on the provider's per-grant code (OAuth `invalid_grant`); client, request, auth and server errors are global faults that keep the stored tokens.
+- **Disconnect only on per-account revocation.** Token-refresh failures revoke one account only on the provider's per-grant code (OAuth `invalid_grant`); client, request, auth and server errors are global faults that keep the stored tokens. Edge: `invalid_grant` also means "token issued to another client", so a client-id change makes it global; confirm the client configuration before disconnecting.
   Example: treating any 400/401/403 from the token endpoint as "revoked" would have wiped every tenant's tokens after one mistyped client secret. Why: a global misconfiguration must never become per-tenant data loss.
 - **Retryable until the resource is readable.** A correctly signed webhook whose resource cannot be fetched yet (404, timeout) answers a retryable status, not 200.
   Example: acknowledging a payment notification that arrived before the payment was readable left a paid charge pending forever.
@@ -36,7 +36,7 @@ Distilled from external review findings (CodeRabbit + iron reviews) that were re
 
 - **Lock, then read.** Values read before taking the row lock are stale; reload the inputs under the lock and act on those.
   Example: a billing sweep planned charges from a row read before locking and billed a subscriber suspended in between. Why: default isolation returns the current row only after the lock.
-- **Lock the parent before aggregating children.** Close/reconcile operations lock the parent row first, then sum.
+- **Lock the parent before aggregating children.** Close/reconcile operations lock the parent row first, then sum, and every writer that changes those children takes the same parent lock; a parent lock nobody else takes protects nothing.
   Example: closing a cash shift summed movements, then locked; a payment committed meanwhile was missing from expected cash. Why: aggregation before the lock misses concurrent writes.
 - **Scope in the write itself.** A write that depends on an authorization check carries the checked scope (tenant, location) in its own predicate under the lock.
   Example: pay/void/note handlers checked location access, then wrote by id; a concurrent location move bypassed the check. Edge: keep a single lock order across all writers to avoid new deadlocks.
@@ -82,6 +82,7 @@ Distilled from external review findings (CodeRabbit + iron reviews) that were re
 
 ## Verification hygiene
 
-- **Race fixes are proven by a test that holds the conflicting lock** in its own transaction, starts the code under test, asserts the code is actually blocked on that lock (bounded wait on the database's blocking-pid view, never a sleep), then commits. A missed race only yields false green.
-- **Triage races by serial equivalence.** A check-then-read race is a defect only if no serial order of the same operations yields the same response.
+- **Race fixes are proven by a test that holds the conflicting lock** in its own transaction, starts the code under test, asserts the code is actually blocked on that lock (bounded wait on the database's blocking-pid view, never a sleep), changes the relevant state, commits, and asserts the resumed code acted on the new state. Blocking alone passes even when inputs were read before the lock.
+- **Triage races by serial equivalence.** A check-then-read race is a defect only if no serial order of the same operations yields the same response, state and effects, and the contract does not require the check at the moment of the read (authorization does).
+- **A wrapper around a check accepts only the tool's documented exit codes and never reuses an old report.** Example: a scanner wrapper parsed `stdout || '[]'` after a crash and read a report file left by the previous run, both reporting clean. Why: a failed check that reads as clean is worse than no check.
 - **Concurrent builds isolate their artifacts.** Worktrees sharing one build directory can execute each other's test binaries; use a private target dir for evidence runs.

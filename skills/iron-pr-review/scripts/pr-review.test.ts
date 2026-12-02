@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { placeFindings, reviewPayload, validateFindings, validLines, type Finding } from './pr-review';
+import { findingMarkers, placeFindings, reviewPayload, runTool, validateFindings, validLines, type Finding, type ScanEnv } from './pr-review';
 
 const diff = [
   'diff --git a/src/a.ts b/src/a.ts',
@@ -49,6 +49,28 @@ describe('placeFindings', () => {
     ], lines);
     expect(inline.map((g) => g.map((f) => f.id))).toEqual([['crit', 'nit']]);
     expect(outside.map((f) => f.id)).toEqual(['far']);
+  });
+});
+
+describe('findingMarkers', () => {
+  test('reads every finding of a merged comment, so a reply can be tied to each of them', () => {
+    const p = reviewPayload([finding({ id: 'a', class: 'Lock, then read' }), finding({ id: 'b', severity: 'nit', class: 'new: x y' })], validLines(diff), 'abc', 'S.');
+    expect(findingMarkers(p.comments[0].body)).toEqual([{ id: 'a', class: 'Lock, then read' }, { id: 'b', class: 'new: x y' }]);
+  });
+});
+
+describe('runTool', () => {
+  const env = { ctx: { baseRefOid: 'b', headRefOid: 'h', validLines: {} }, outDir: '/tmp', add: () => {} } as ScanEnv;
+  const spec = (run: () => Promise<string | void>) => ({ name: 'probe', bin: 'sh', skipReason: 'no files', targets: (f: string[]) => f, run });
+
+  test('a scanner that crashes is recorded as failed, never as clean', async () => {
+    expect(await runTool(spec(async () => { throw new Error('exited 2'); }), env, ['a.ts'])).toBe('failed: exited 2');
+  });
+
+  test('no matching files is a skip with its reason, and a missing binary is unavailable', async () => {
+    expect(await runTool(spec(async () => {}), env, [])).toBe('skipped: no files');
+    expect(await runTool({ ...spec(async () => {}), bin: 'no-such-scanner-xyz' }, env, ['a.ts'])).toBe('unavailable');
+    expect(await runTool(spec(async () => {}), env, ['a.ts'])).toBe('ok');
   });
 });
 

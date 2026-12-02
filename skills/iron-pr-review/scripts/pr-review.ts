@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 export type Severity = 'critical' | 'major' | 'minor' | 'nit';
@@ -106,12 +106,13 @@ export function reviewPayload(findings: Finding[], lines: ValidLines, headSha: s
   };
 }
 
-async function sh(cmd: string[], opts: { cwd?: string; allowFail?: boolean; timeoutMs?: number } = {}) {
+async function sh(cmd: string[], opts: { cwd?: string; allowFail?: boolean; okCodes?: number[]; timeoutMs?: number } = {}) {
   const p = Bun.spawn(cmd, { cwd: opts.cwd, stdout: 'pipe', stderr: 'pipe' });
   const timer = setTimeout(() => p.kill(), opts.timeoutMs ?? 300_000);
   const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   clearTimeout(timer);
-  if (code !== 0 && !opts.allowFail) throw new Error(cmd.join(' ') + ' exited ' + code + ': ' + stderr.slice(0, 500));
+  const accepted = opts.allowFail || (opts.okCodes ?? [0]).includes(code);
+  if (!accepted) throw new Error(cmd.join(' ') + ' exited ' + code + ': ' + stderr.slice(0, 500));
   return { stdout, stderr, code };
 }
 
@@ -131,16 +132,17 @@ async function prContext(pr: string, outDir: string) {
 
 interface ToolFinding { tool: string; file: string; line: number; rule: string; message: string; severity: string; inDiff: boolean }
 
-interface ScanEnv {
+export interface ScanEnv {
   ctx: { baseRefOid: string; headRefOid: string; validLines: ValidLines };
   outDir: string;
   add: (tool: string, file: string, line: number, rule: string, message: string, severity: string) => void;
 }
 
-interface ToolSpec {
+export interface ToolSpec {
   name: string;
   skipReason: string;
   targets: (files: string[]) => string[] | typeof WHOLE_REPO;
+  bin?: string;
   run: (env: ScanEnv, targets: string[]) => Promise<string | void>;
 }
 
@@ -148,6 +150,7 @@ const WHOLE_REPO = 'whole-repo' as const;
 const SOURCE_FILE = /\.(ts|tsx|js|jsx|py|go|rs|rb|java|php|sh)$/;
 const LOCKFILE = /(^|\/)(bun\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|uv\.lock|poetry\.lock|go\.sum|Gemfile\.lock)$/;
 const SEMGREP_TIMEOUT_MS = 600_000;
+const FOUND_OR_CLEAN = [0, 1];
 
 const TOOLS: ToolSpec[] = [
   {
@@ -155,8 +158,10 @@ const TOOLS: ToolSpec[] = [
     skipReason: 'no source files',
     targets: (files) => files.filter((f) => SOURCE_FILE.test(f)),
     run: async (env, targets) => {
-      const r = await sh(['semgrep', 'scan', '--config', 'p/default', '--metrics', 'off', '--json', '--quiet', ...targets], { allowFail: true, timeoutMs: SEMGREP_TIMEOUT_MS });
-      for (const x of JSON.parse(r.stdout).results ?? []) env.add('semgrep', x.path, x.start.line, x.check_id, x.extra.message, x.extra.severity);
+      const r = await sh(['semgrep', 'scan', '--config', 'p/default', '--metrics', 'off', '--json', '--quiet', ...targets], { okCodes: FOUND_OR_CLEAN, timeoutMs: SEMGREP_TIMEOUT_MS });
+      const out = JSON.parse(r.stdout);
+      for (const x of out.results ?? []) env.add('semgrep', x.path, x.start.line, x.check_id, x.extra.message, x.extra.severity);
+      if (out.errors?.length) return 'partial: ' + out.errors.length + ' semgrep errors';
     },
   },
   {
@@ -165,7 +170,8 @@ const TOOLS: ToolSpec[] = [
     targets: () => WHOLE_REPO,
     run: async (env) => {
       const report = join(env.outDir, 'gitleaks.json');
-      await sh(['gitleaks', 'git', '--no-banner', '--log-opts', env.ctx.baseRefOid + '..' + env.ctx.headRefOid, '--report-format', 'json', '--report-path', report], { allowFail: true });
+      rmSync(report, { force: true });
+      await sh(['gitleaks', 'git', '--no-banner', '--log-opts', env.ctx.baseRefOid + '..' + env.ctx.headRefOid, '--report-format', 'json', '--report-path', report], { okCodes: FOUND_OR_CLEAN });
       for (const x of JSON.parse(readFileSync(report, 'utf8')) ?? []) env.add('gitleaks', x.File, x.StartLine, x.RuleID, x.Description, 'ERROR');
     },
   },
@@ -174,7 +180,7 @@ const TOOLS: ToolSpec[] = [
     skipReason: 'no lockfile changed',
     targets: (files) => files.filter((f) => LOCKFILE.test(f)),
     run: async (env, targets) => {
-      const r = await sh(['osv-scanner', 'scan', 'source', '--format', 'json', ...targets.flatMap((l) => ['-L', l])], { allowFail: true });
+      const r = await sh(['osv-scanner', 'scan', 'source', '--format', 'json', ...targets.flatMap((l) => ['-L', l])], { okCodes: FOUND_OR_CLEAN });
       for (const res of JSON.parse(r.stdout).results ?? []) for (const p of res.packages ?? []) for (const v of p.vulnerabilities ?? [])
         env.add('osv-scanner', res.source.path, 1, v.id, p.package.name + '@' + p.package.version + ': ' + (v.summary ?? ''), 'WARNING');
     },
@@ -184,8 +190,8 @@ const TOOLS: ToolSpec[] = [
     skipReason: 'no shell files',
     targets: (files) => files.filter((f) => f.endsWith('.sh')),
     run: async (env, targets) => {
-      const r = await sh(['shellcheck', '-f', 'json', ...targets], { allowFail: true });
-      for (const x of JSON.parse(r.stdout || '[]')) env.add('shellcheck', x.file, x.line, 'SC' + x.code, x.message, x.level);
+      const r = await sh(['shellcheck', '-f', 'json', ...targets], { okCodes: FOUND_OR_CLEAN });
+      for (const x of JSON.parse(r.stdout)) env.add('shellcheck', x.file, x.line, 'SC' + x.code, x.message, x.level);
     },
   },
   {
@@ -193,17 +199,17 @@ const TOOLS: ToolSpec[] = [
     skipReason: '',
     targets: () => WHOLE_REPO,
     run: async (env) => {
-      const r = await sh(['entropy', 'check', '--base', env.ctx.baseRefOid], { allowFail: true });
+      const r = await sh(['entropy', 'check', '--base', env.ctx.baseRefOid], { okCodes: FOUND_OR_CLEAN });
       writeFileSync(join(env.outDir, 'entropy.txt'), r.stdout + r.stderr);
       return 'ok (exit ' + r.code + ', see entropy.txt)';
     },
   },
 ];
 
-async function runTool(spec: ToolSpec, env: ScanEnv, files: string[]): Promise<string> {
+export async function runTool(spec: ToolSpec, env: ScanEnv, files: string[]): Promise<string> {
   const targets = spec.targets(files);
   if (targets !== WHOLE_REPO && targets.length === 0) return 'skipped: ' + spec.skipReason;
-  if (!(await available(spec.name))) return 'unavailable';
+  if (!(await available(spec.bin ?? spec.name))) return 'unavailable';
   try {
     return (await spec.run(env, targets === WHOLE_REPO ? [] : targets)) ?? 'ok';
   } catch (e) {
@@ -230,8 +236,9 @@ async function scan(pr: string, outDir: string) {
 
 async function post(pr: string, outDir: string, findingsPath: string, summaryPath: string, go: boolean) {
   const ctx = JSON.parse(readFileSync(join(outDir, 'context.json'), 'utf8'));
-  const live = JSON.parse((await sh(['gh', 'pr', 'view', pr, '--json', 'headRefOid'])).stdout).headRefOid;
-  if (live !== ctx.headRefOid) throw new Error('PR head moved to ' + live + ' since context was taken; rerun context and re-check findings');
+  const live = JSON.parse((await sh(['gh', 'pr', 'view', pr, '--json', 'headRefOid,baseRefName'])).stdout);
+  if (live.headRefOid !== ctx.headRefOid) throw new Error('PR head moved to ' + live.headRefOid + ' since context was taken; rerun context and re-check findings');
+  if (live.baseRefName !== ctx.baseRefName) throw new Error('PR was retargeted to ' + live.baseRefName + ' since context was taken; rerun context and re-check findings');
   const findings = validateFindings(JSON.parse(readFileSync(findingsPath, 'utf8')));
   const payload = reviewPayload(findings, ctx.validLines, ctx.headRefOid, readFileSync(summaryPath, 'utf8'));
   const file = join(outDir, 'review-payload.json');
@@ -239,6 +246,10 @@ async function post(pr: string, outDir: string, findingsPath: string, summaryPat
   if (!go) return { dryRun: true, payload: file, inline: payload.comments.length };
   const r = await sh(['gh', 'api', '--method', 'POST', 'repos/' + ctx.nwo + '/pulls/' + ctx.number + '/reviews', '--input', file]);
   return { posted: JSON.parse(r.stdout).html_url, inline: payload.comments.length };
+}
+
+export function findingMarkers(body: string): { id: string; class: string }[] {
+  return [...body.matchAll(new RegExp(MARKER + ':(\\S+) class=(\\S+)', 'g'))].map((m) => ({ id: m[1], class: m[2].replace(/_/g, ' ') }));
 }
 
 interface Thread { id: number; path: string; line: number | null; author: string; body: string; inReplyTo: number | null; reactions: Record<string, number> }
@@ -255,12 +266,11 @@ async function harvest(pr: string) {
   const roots = comments.filter((c) => c.inReplyTo === null);
   return roots
     .map((root) => {
-      const marker = new RegExp(MARKER + ':(\\S+) class=(\\S+)').exec(root.body);
+      const findings = findingMarkers(root.body);
       const replies = comments.filter((c) => c.inReplyTo === root.id).map((c) => ({ author: c.author, body: c.body.slice(0, 1500) }));
       return {
-        source: marker ? OWN_THREAD : root.author,
-        findingId: marker?.[1] ?? null,
-        class: marker?.[2]?.replace(/_/g, ' ') ?? null,
+        source: findings.length ? OWN_THREAD : root.author,
+        findings,
         path: root.path, line: root.line,
         comment: root.body.replace(/<!--[\s\S]*?-->/g, '').slice(0, 2000),
         reactions: root.reactions, replies,
@@ -277,7 +287,7 @@ async function reply(pr: string, repliesPath: string, go: boolean) {
   const threadOf = new Map<string, number>();
   for (const c of raw) {
     if (c.in_reply_to_id) continue;
-    for (const m of String(c.body).matchAll(new RegExp(MARKER + ':(\\S+) class=', 'g'))) threadOf.set(m[1], c.id);
+    for (const f of findingMarkers(String(c.body))) threadOf.set(f.id, c.id);
   }
   const missing = Object.keys(replies).filter((id) => !threadOf.has(id));
   if (missing.length) throw new Error('no inline thread for: ' + missing.join(', '));
