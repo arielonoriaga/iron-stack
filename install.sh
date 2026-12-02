@@ -141,7 +141,7 @@ install_skills_and_agents() {
       cp -R "$skill_path" "$AGENTS_SKILLS_DIR/$skill_name"
     fi
   done
-  ok "Installed 10 Iron skills -> $CLAUDE_DIR/skills/"
+  ok "Installed 11 Iron skills -> $CLAUDE_DIR/skills/"
 
   local agent_file
   for agent_file in "$src_dir"/agents/iron-*.md; do
