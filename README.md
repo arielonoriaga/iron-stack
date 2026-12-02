@@ -15,7 +15,7 @@ AI coding agents forget what they learned last session, check one screen size, a
 - **Memory that persists** — a local SQLite search hub keeps decisions, fixes and lessons across sessions and projects.
 - **Mobile and desktop at once** — iron-browser drives phone and desktop Chromium panes side by side, with 26 MCP tools.
 - **Performance you can see** — WebGL, CPU and heap profiling the agent reads directly.
-- **Review before it ships** — 10 `iron-*` skills and 7 subagents implement, adversarially review and verify changes.
+- **Review before it ships** — 11 `iron-*` skills and 7 subagents implement, adversarially review and verify changes, and review pull requests CodeRabbit-style with learnings from past review threads.
 - **A terminal for agent fleets** — iron-term runs many agents natively and sleeps idle ones at 0 MB.
 - **Works with your agent** — Claude Code, Codex, OpenCode, Cursor and Antigravity over standard MCP. MIT licensed.
 
@@ -64,14 +64,14 @@ flowchart LR
 
 | | Pillar | Status | What it does |
 | :--- | :--- | :--- | :--- |
-| **01** | **[Iron Memory (`iron`)](#01--iron-memory--available-now--v031)** · root (`src/`, `skills/`, `agents/`) | 🟢 **Available Now · `v0.3.1`** | SQLite FTS5 + 512-dim Hybrid RRF memory hub (6 stdio MCP tools), `iron ui` Second Brain, 10 `iron-*` skills & 7 subagents. |
+| **01** | **[Iron Memory (`iron`)](#01--iron-memory--available-now--v031)** · root (`src/`, `skills/`, `agents/`) | 🟢 **Available Now · `v0.3.1`** | SQLite FTS5 + 512-dim Hybrid RRF memory hub (6 stdio MCP tools), `iron ui` Second Brain, 11 `iron-*` skills & 7 subagents. |
 | **02** | **[iron-browser](#02--iron-browser--public-beta--v011)** · [`packages/iron-browser/`](packages/iron-browser) | 🟠 **Public Beta · `v0.1.1`** | Dual-viewport Chromium, single-flight HTTP/WS/SSE/SFS2X dedup, WebGL & off-thread V8 CPU/Heap labs, 8-edge Agent Chat Dock, **26 MCP tools**. |
 | **03** | **[iron-term](#03--iron-term--public-preview--v010)** · [`packages/iron-term/`](packages/iron-term) | 🔵 **Public Preview · `v0.1.0`** | Native Rust + GPUI fleet terminal (*Alacritty Blade*): headless `iron-agentd`, 0 off-screen GPU frames, 0 MB hibernation, Whisper Rail, `iron-termctl`. |
 
 ```mermaid
 flowchart TB
   subgraph Stack["The Iron Stack · zero-cloud · local-first · MIT monorepo"]
-    Memory["01 · Iron Memory · iron (root)<br/>SQLite FTS5 + Hybrid RRF · 6 MCP tools · iron ui · 10 skills · 7 subagents"]
+    Memory["01 · Iron Memory · iron (root)<br/>SQLite FTS5 + Hybrid RRF · 6 MCP tools · iron ui · 11 skills · 7 subagents"]
     Browser["02 · iron-browser (packages/iron-browser)<br/>390×844 + 1280×720 · HTTP/WS/SFS2X dedup · WebGL/CPU/Heap · 26 MCP tools"]
     Term["03 · iron-term (packages/iron-term)<br/>Rust + GPUI · headless iron-agentd · 0 MB hibernation · iron-termctl"]
   end
@@ -92,7 +92,7 @@ flowchart TB
 > **ONE INSTALLER · `--browser` · `--term` · `--all`**
 
 ```sh
-# Default: iron CLI/MCP binary + 10 iron-* skills + 7 subagents + Claude Code MCP registration
+# Default: iron CLI/MCP binary + 11 iron-* skills + 7 subagents + Claude Code MCP registration
 curl -fsSL https://raw.githubusercontent.com/arielonoriaga/iron-stack/main/install.sh | bash
 
 # Add iron-browser (needs bun + cargo) and/or iron-term (needs cargo)
@@ -141,7 +141,7 @@ Coming from another memory MCP (the official knowledge-graph server, mem0, basic
 
 ### Persistent Second Brain memory and adversarial review gates that never drift.
 
-One Rust binary (`iron`) gives every CLI agent a local SQLite FTS5 + 512-dim Hybrid Reciprocal Rank Fusion memory hub at `~/.local/share/iron/memory.db`, with stdio MCP tools, an interactive Second Brain, Trust Desk & Agent Lens UI (`iron ui`), 10 skills and 7 subagents.
+One Rust binary (`iron`) gives every CLI agent a local SQLite FTS5 + 512-dim Hybrid Reciprocal Rank Fusion memory hub at `~/.local/share/iron/memory.db`, with stdio MCP tools, an interactive Second Brain, Trust Desk & Agent Lens UI (`iron ui`), 11 skills and 7 subagents.
 
 | | |
 | :--- | :--- |
@@ -311,6 +311,7 @@ Every tool enforces hard UTF-8 output byte budgets (`max_bytes` / `--max-bytes`)
 | **`iron-debug`** | Production-grade systematic debugging (`repro → hypothesis → instrument → root cause → fix → invariant backprop`). |
 | **`iron-perf`** | Measurement-first performance engineering: baseline flamegraphs, query plans, and RUM evidence before any optimization edit. |
 | **`iron-maintain`** | Instruction & memory hygiene: inventories CLAUDE.md/AGENTS.md/MEMORY.md, classifies each section (keep / route / memory / dup / stale / enforced) using `iron memory audit-drift` + `consolidate` signals, relocates knowledge, prunes, and proves no load-bearing rule was lost. |
+| **`iron-pr-review`** | CodeRabbit-style PR review on top of the iron reviewers: deterministic tool pass (`semgrep`, `gitleaks`, `osv-scanner`, `shellcheck`, `entropy`), typed review learnings (false positive, correction, preference, confirmed) that steer and filter findings, one GitHub review with inline comments on diff lines only, and a `harvest` step that turns replies and external bot threads into learnings. |
 
 **Subagents** (`agents/iron-*.md`): `iron-backend-dev` · `iron-backend-review` · `iron-frontend-dev` · `iron-frontend-review` · `iron-security-dev` · `iron-security-review` · `iron-verifier`
 
