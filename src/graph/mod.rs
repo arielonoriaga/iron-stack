@@ -13,6 +13,7 @@ pub mod shared_pairs;
 pub mod store;
 pub mod suggest;
 pub mod sync;
+pub mod tests_select;
 pub mod ts_client;
 pub mod types;
 pub mod web_client;
@@ -455,4 +456,54 @@ pub fn query_mcp(db: &Path, req: McpGraphRequest) -> Result<Value> {
 fn open_readonly_graph(db: &Path) -> Result<Option<GraphStore>> {
     let path = graph_db_path(db).context("system-graph requires a durable index path")?;
     GraphStore::open_readonly(&path)
+}
+
+fn resolve_repo_root_for_tests(db: &Path, repo: Option<&str>) -> Result<PathBuf> {
+    if let Some(name) = repo {
+        let p = Path::new(name);
+        if p.is_dir() {
+            return Ok(p.to_path_buf());
+        }
+        if let Ok((cfg, _)) = load_config(db) {
+            let candidate = cfg.repos_root.join(name);
+            if candidate.is_dir() {
+                return Ok(candidate);
+            }
+        }
+        bail!("cannot resolve repository path `{name}`");
+    }
+    let cwd = std::env::current_dir().context("cannot determine current directory")?;
+    let mut cur = cwd.as_path();
+    loop {
+        if cur.join(".git").exists() {
+            return Ok(cur.to_path_buf());
+        }
+        let Some(parent) = cur.parent() else {
+            return Ok(cwd);
+        };
+        cur = parent;
+    }
+}
+
+pub fn query_tests(
+    db: &Path,
+    files: &[PathBuf],
+    repo: Option<&str>,
+    as_json: bool,
+) -> Result<String> {
+    let repo_root = resolve_repo_root_for_tests(db, repo)?;
+    let changed: Vec<String> = if files.is_empty() {
+        tests_select::git_uncommitted_files(&repo_root)?
+    } else {
+        files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    };
+    let sel = tests_select::select_affected_tests(&repo_root, &changed)?;
+    if as_json {
+        crate::output::encode(&tests_select::format_test_selection_json(&sel))
+    } else {
+        Ok(tests_select::format_test_selection_text(&sel))
+    }
 }

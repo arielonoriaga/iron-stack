@@ -1649,11 +1649,18 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
             : `Ranked at <strong>${mult.toFixed(2)}×</strong> for <code class="mono">developer</code>${rec.source_type === 'markdown' ? ' &amp; <code class="mono">reviewer</code>' : ' only (excluded from <code class="mono">reviewer</code>)'} · ${s.confirm_count > 0 ? `<strong style="color:var(--ok);">confirmed ${s.confirm_count}×</strong>` : '<strong style="color:var(--warn);">never human-verified</strong>'} · ${fmtNum(rec.outgoing_link_count)} out / ${fmtNum(rec.incoming_link_count)} in links.`)}
       </div>
 
-      ${rec.drift?.drifted ? `
+      ${rec.drift?.drifted ? (() => {
+        const parts = [];
+        if ((rec.drift.missing_paths || []).length) parts.push(`Missing path(s): <code class="mono">${esc(rec.drift.missing_paths.join(', '))}</code>`);
+        if ((rec.drift.missing_commits || []).length) parts.push(`Missing commit(s): <code class="mono">${esc(rec.drift.missing_commits.join(', '))}</code>`);
+        if ((rec.drift.out_of_bounds_lines || []).length) parts.push(`Out-of-bounds line(s): <code class="mono">${esc(rec.drift.out_of_bounds_lines.join(', '))}</code>`);
+        if ((rec.drift.moved_symbols || []).length) parts.push(`Moved symbol(s): <code class="mono">${esc(rec.drift.moved_symbols.join('; '))}</code>`);
+        return `
         <div class="trust-sentence" style="border-left-color:var(--bad);background:var(--bad-soft);">
-          <strong style="color:var(--bad);">⚠ Drifted from HEAD (0.5× rank decay)</strong> — Missing cited repo path(s): <code class="mono">${esc((rec.drift.missing_paths || []).join(', '))}</code>
+          <strong style="color:var(--bad);">⚠ Drifted from HEAD (0.5× rank decay)</strong>${parts.length ? ' — ' + parts.join(' · ') : ''}
         </div>
-      ` : ''}
+      `;
+      })() : ''}
 
       ${rec.needs_review ? `
         <div class="trust-sentence" style="border-left-color:var(--warn);background:var(--warn-soft);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">

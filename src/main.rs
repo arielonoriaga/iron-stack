@@ -205,6 +205,12 @@ enum MemoryCommand {
         #[arg(long)]
         repo: PathBuf,
     },
+    Doctor {
+        #[arg(long)]
+        claude_root: Option<PathBuf>,
+        #[arg(long)]
+        repos_root: Option<PathBuf>,
+    },
     Recall {
         #[arg(long)]
         path: PathBuf,
@@ -346,6 +352,13 @@ enum GraphCommand {
     StaleMemories {
         #[command(flatten)]
         opts: GraphQueryArgs,
+    },
+    Tests {
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -585,6 +598,9 @@ fn run_graph(db: &std::path::Path, command: GraphCommand) -> Result<()> {
         GraphCommand::StaleMemories { opts } => {
             graph::query_stale_memories(db, opts.repo.as_deref(), opts.limit, opts.max_bytes)?
         }
+        GraphCommand::Tests { files, repo, json } => {
+            graph::query_tests(db, &files, repo.as_deref(), json)?
+        }
     };
     io::stdout().lock().write_all(text.as_bytes())?;
     Ok(())
@@ -642,6 +658,7 @@ fn run_readonly_memory(db: &std::path::Path, command: MemoryCommand) -> Result<s
         | MemoryCommand::Backup { .. }
         | MemoryCommand::Sleep { .. }
         | MemoryCommand::AuditDrift { .. }
+        | MemoryCommand::Doctor { .. }
         | MemoryCommand::Recall { .. }
         | MemoryCommand::Graph { .. }
         | MemoryCommand::Outcome { .. } => unreachable!(),
@@ -750,6 +767,16 @@ fn run(cli: Cli) -> Result<()> {
         Command::Memory {
             command: MemoryCommand::AuditDrift { project, repo },
         } => drift::audit_and_save_drift(&db, &project, &repo)?,
+        Command::Memory {
+            command:
+                MemoryCommand::Doctor {
+                    claude_root,
+                    repos_root,
+                },
+        } => {
+            let claude_root = claude_root.or_else(|| home_path(".claude").ok());
+            drift::run_doctor(&db, claude_root.as_deref(), repos_root.as_deref())?
+        }
         Command::Memory {
             command:
                 MemoryCommand::Outcome {

@@ -27,6 +27,12 @@ pub struct DriftEntry {
     pub missing_ratio: f64,
     pub drifted: bool,
     pub checked_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_commits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_of_bounds_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,7 +367,7 @@ pub fn record_file_recall(db: &Path, session_id: &str, path: &Path) -> Result<Va
     let already_recalled = load_ledger(db)?
         .sessions
         .iter()
-        .any(|s| s.session_id == session_id && s.record_ids.iter().any(|r| *r == id));
+        .any(|s| s.session_id == session_id && s.record_ids.contains(&id));
     let reinforced = !already_recalled && crate::native::reinforce_once(db, &id)?;
     record_session_recall(db, session_id, &project, &id)?;
     Ok(json!({"found": true, "id": id, "project": project, "reinforced": reinforced}))
@@ -472,6 +478,12 @@ pub fn build_review_queue(store: &Store, state: &mut IntelligenceState) -> Resul
     }
 
     // 3. Drifted from HEAD (priority = 3), skipping superseded records
+    let drift_issue_count = |d: &DriftEntry| -> usize {
+        d.missing_paths.len()
+            + d.missing_commits.len()
+            + d.out_of_bounds_lines.len()
+            + d.moved_symbols.len()
+    };
     let mut drifted: Vec<(&String, &DriftEntry)> = state
         .drift
         .iter()
@@ -480,7 +492,8 @@ pub fn build_review_queue(store: &Store, state: &mut IntelligenceState) -> Resul
     drifted.sort_by(|a, b| {
         b.1.missing_ratio
             .total_cmp(&a.1.missing_ratio)
-            .then_with(|| b.1.missing_paths.len().cmp(&a.1.missing_paths.len()))
+            .then_with(|| drift_issue_count(b.1).cmp(&drift_issue_count(a.1)))
+            .then_with(|| a.0.cmp(b.0))
     });
     for (rid, d) in drifted {
         if queue.len() >= MAX_REVIEW_QUEUE {
@@ -492,13 +505,64 @@ pub fn build_review_queue(store: &Store, state: &mut IntelligenceState) -> Resul
         if let Ok(Some(rec)) = store.get(rid)
             && seen_ids.insert(rid.clone())
         {
-            let sample = d
-                .missing_paths
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
+            let mut parts = Vec::new();
+            if !d.missing_paths.is_empty() {
+                let sample = d
+                    .missing_paths
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                parts.push(format!(
+                    "Missing {} cited path(s) in repo HEAD: {sample}",
+                    d.missing_paths.len()
+                ));
+            }
+            if !d.missing_commits.is_empty() {
+                let sample = d
+                    .missing_commits
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                parts.push(format!(
+                    "{} missing commit SHA(s): {sample}",
+                    d.missing_commits.len()
+                ));
+            }
+            if !d.out_of_bounds_lines.is_empty() {
+                let sample = d
+                    .out_of_bounds_lines
+                    .iter()
+                    .take(2)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                parts.push(format!(
+                    "{} out-of-bounds line anchor(s): {sample}",
+                    d.out_of_bounds_lines.len()
+                ));
+            }
+            if !d.moved_symbols.is_empty() {
+                let sample = d
+                    .moved_symbols
+                    .iter()
+                    .take(2)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                parts.push(format!(
+                    "{} moved symbol(s): {sample}",
+                    d.moved_symbols.len()
+                ));
+            }
+            let reason = if parts.is_empty() {
+                "Drifted from repo HEAD".to_owned()
+            } else {
+                parts.join(" · ")
+            };
             queue.push(ReviewItem {
                 kind: "code_drift".to_owned(),
                 priority: 3,
@@ -506,11 +570,7 @@ pub fn build_review_queue(store: &Store, state: &mut IntelligenceState) -> Resul
                 peer_id: None,
                 title: rec.title,
                 project: rec.project,
-                reason: format!(
-                    "Missing {} cited path(s) in repo HEAD: {}",
-                    d.missing_paths.len(),
-                    sample
-                ),
+                reason,
             });
         }
     }
@@ -723,5 +783,63 @@ mod tests {
         symlink(&victim, &path).unwrap();
         assert!(load_state(&db).is_err());
         assert!(save_state(&db, &state).is_err());
+    }
+
+    #[test]
+    fn review_queue_formats_commit_line_and_moved_symbol_drift_without_zero_missing_paths() {
+        use crate::model::{ImportBatch, MemoryRecord};
+
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("memory.db");
+        let mut store = Store::open(&db, true).unwrap();
+        store
+            .apply(&ImportBatch {
+                groups: vec!["seed".into()],
+                records: vec![MemoryRecord {
+                    id: "rec_drift_a3".into(),
+                    source_group: "seed".into(),
+                    source_key: "k1".into(),
+                    source_type: "markdown".into(),
+                    kind: "curated".into(),
+                    project: "acme".into(),
+                    title: "Moved billing anchor".into(),
+                    content: "See `process_payment` at `src/billing.rs:2`.".into(),
+                    source_path: "/mem/b.md".into(),
+                    updated_at: 1_700_000_000_000,
+                    metadata: json!({}),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut state = IntelligenceState::default();
+        state.drift.insert(
+            "rec_drift_a3".into(),
+            DriftEntry {
+                project: "acme".into(),
+                missing_paths: Vec::new(),
+                verified_paths: vec!["src/billing.rs".into()],
+                missing_ratio: 0.0,
+                drifted: true,
+                checked_at: 1_700_000_000_000,
+                missing_commits: vec!["deadbeef99".into()],
+                out_of_bounds_lines: vec!["src/billing.rs:999 (file has 17 lines)".into()],
+                moved_symbols: vec!["`process_payment` is no longer at src/billing.rs:2; now at line 15".into()],
+            },
+        );
+        build_review_queue(&store, &mut state).unwrap();
+        let item = state
+            .review_queue
+            .iter()
+            .find(|i| i.record_id == "rec_drift_a3")
+            .expect("expected review item");
+        assert!(
+            !item.reason.contains("Missing 0 cited path"),
+            "unexpected zero-path wording: {}",
+            item.reason
+        );
+        assert!(item.reason.contains("deadbeef99"), "reason={}", item.reason);
+        assert!(item.reason.contains("out-of-bounds"), "reason={}", item.reason);
+        assert!(item.reason.contains("moved symbol"), "reason={}", item.reason);
     }
 }

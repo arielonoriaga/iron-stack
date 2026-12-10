@@ -69,14 +69,69 @@ fn has_prescriptive_polarity(text: &str) -> bool {
     contains_word_cue(&lower, PRESCRIPTIVE_CUES)
 }
 
+fn anchor_match_needle(anchor: &str) -> &str {
+    anchor
+        .strip_prefix("sym:")
+        .or_else(|| anchor.strip_prefix("file:"))
+        .or_else(|| anchor.strip_prefix("path:"))
+        .or_else(|| anchor.strip_prefix("code:"))
+        .unwrap_or(anchor)
+}
+
+/// Extracts an anchor-local polarity window: every line mentioning `anchor` plus ±1
+/// adjacent line within the same paragraph (never crossing blank lines or headings),
+/// and `title` whenever `title` mentions `anchor`.
+fn anchor_local_context(title: &str, content: &str, anchor: &str) -> String {
+    let needle = anchor_match_needle(anchor).to_ascii_lowercase();
+    if needle.is_empty() {
+        return String::new();
+    }
+    let mut chunks = Vec::new();
+    if title.to_ascii_lowercase().contains(&needle) {
+        chunks.push(title);
+    }
+    let lines: Vec<&str> = content.lines().map(str::trim).collect();
+    let mut picked = vec![false; lines.len()];
+    let is_body_line = |l: &str| !l.is_empty() && !l.starts_with('#');
+    for (idx, line) in lines.iter().enumerate() {
+        if line.to_ascii_lowercase().contains(&needle) {
+            if idx > 0 && is_body_line(line) && is_body_line(lines[idx - 1]) {
+                picked[idx - 1] = true;
+            }
+            if !line.is_empty() {
+                picked[idx] = true;
+            }
+            if idx + 1 < lines.len() && is_body_line(lines[idx + 1]) {
+                picked[idx + 1] = true;
+            }
+        }
+    }
+    for (idx, keep) in picked.into_iter().enumerate() {
+        if keep {
+            chunks.push(lines[idx]);
+        }
+    }
+    chunks.join("\n")
+}
+
+fn anchor_polarity(title: &str, content: &str, anchor: &str) -> (bool, bool) {
+    let local = anchor_local_context(title, content, anchor);
+    if local.is_empty() {
+        return (false, false);
+    }
+    (
+        has_prohibitive_polarity(&local),
+        has_prescriptive_polarity(&local),
+    )
+}
+
 pub fn detect_contradictions(store: &Store) -> Result<Vec<Contradiction>> {
     struct ActiveDoc {
         id: String,
         title: String,
+        content: String,
         root: String,
         anchors: Vec<String>,
-        prohibitive: bool,
-        prescriptive: bool,
     }
 
     let mut docs = Vec::new();
@@ -105,14 +160,12 @@ pub fn detect_contradictions(store: &Store) -> Result<Vec<Contradiction>> {
             if anchors.is_empty() {
                 continue;
             }
-            let combined = format!("{}\n{}", rec.title, rec.content);
             docs.push(ActiveDoc {
                 root: canonical_project_root(&rec.project),
                 id: rec.id,
                 title: rec.title,
+                content: rec.content,
                 anchors,
-                prohibitive: has_prohibitive_polarity(&combined),
-                prescriptive: has_prescriptive_polarity(&combined),
             });
         }
     }
@@ -149,22 +202,35 @@ pub fn detect_contradictions(store: &Store) -> Result<Vec<Contradiction>> {
         if superseded_pairs.contains(&(a.id.clone(), b.id.clone())) {
             continue;
         }
-        // Opposing polarity: one prohibits/deprecates while the other prescribes without prohibition
-        let opposing = (a.prohibitive && b.prescriptive && !b.prohibitive)
-            || (b.prohibitive && a.prescriptive && !a.prohibitive);
-        if !opposing {
-            continue;
-        }
         shared.sort();
         shared.dedup();
-        let preview = shared.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+
+        // Evaluate opposing polarity locally around each shared anchor so multi-topic
+        // docs neither false-positive across unrelated sections nor mask real conflicts.
+        let conflicting: Vec<String> = shared
+            .into_iter()
+            .filter(|anchor| {
+                let (a_proh, a_pres) = anchor_polarity(&a.title, &a.content, anchor);
+                let (b_proh, b_pres) = anchor_polarity(&b.title, &b.content, anchor);
+                (a_proh && b_pres && !b_proh) || (b_proh && a_pres && !a_proh)
+            })
+            .collect();
+        if conflicting.is_empty() {
+            continue;
+        }
+        let preview = conflicting
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
         contradictions.push(Contradiction {
             a_id: a.id.clone(),
             a_title: a.title.clone(),
             b_id: b.id.clone(),
             b_title: b.title.clone(),
             project: a.root.clone(),
-            shared_anchors: shared,
+            shared_anchors: conflicting,
             reason: format!("Opposing directives sharing technical anchor(s): {preview}"),
         });
     }
@@ -366,5 +432,74 @@ mod tests {
         let recovered = run(&db, None).unwrap();
         assert_eq!(recovered["graph"]["ok"], false);
         assert!(recovered["graph"]["error"].as_str().is_some());
+    }
+
+    #[test]
+    fn anchor_local_contradictions_ignore_unrelated_sections_and_catch_multi_topic_conflicts() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("memory.db");
+        let mut store = Store::open(&db, true).unwrap();
+        store
+            .apply(&ImportBatch {
+                groups: vec!["seed".into()],
+                records: vec![
+                    // Multi-topic doc: prohibits legacy_foo in §1, prescribes invoice_sync_worker in §2
+                    MemoryRecord {
+                        id: "rec_multi".into(),
+                        source_group: "seed".into(),
+                        source_key: "m".into(),
+                        source_type: "markdown".into(),
+                        kind: "curated".into(),
+                        project: "acme".into(),
+                        title: "Backend rules".into(),
+                        content: "## Legacy\nNever use `legacy_foo`.\n\n## Billing\nAlways run `invoice_sync_worker` on startup.\n\n## Metrics\nRecord `shared_neutral_metric` once per minute.\n".into(),
+                        source_path: "/mem/m.md".into(),
+                        updated_at: 1_700_000_000_000,
+                        metadata: json!({}),
+                    },
+                    // Contradicts invoice_sync_worker specifically
+                    MemoryRecord {
+                        id: "rec_conflict".into(),
+                        source_group: "seed".into(),
+                        source_key: "c".into(),
+                        source_type: "iron".into(),
+                        kind: "correction".into(),
+                        project: "acme".into(),
+                        title: "Disable invoice_sync_worker".into(),
+                        content: "Never run `invoice_sync_worker` on startup; it is deprecated.".into(),
+                        source_path: "native://iron/c".into(),
+                        updated_at: 1_700_000_005_000,
+                        metadata: json!({}),
+                    },
+                    // Shares only shared_neutral_metric neutrally, while prescribing an unrelated thing
+                    MemoryRecord {
+                        id: "rec_unrelated".into(),
+                        source_group: "seed".into(),
+                        source_key: "u".into(),
+                        source_type: "markdown".into(),
+                        kind: "curated".into(),
+                        project: "acme".into(),
+                        title: "Observability notes".into(),
+                        content: "## Alerts\nAlways enable pager alerts.\n\n## Telemetry\n`shared_neutral_metric` is exported as a gauge.\n".into(),
+                        source_path: "/mem/u.md".into(),
+                        updated_at: 1_700_000_006_000,
+                        metadata: json!({}),
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let conflicts = detect_contradictions(&store).unwrap();
+        assert_eq!(conflicts.len(), 1, "conflicts={conflicts:?}");
+        assert_eq!(conflicts[0].shared_anchors, vec!["sym:invoice_sync_worker"]);
+        let ids = [conflicts[0].a_id.as_str(), conflicts[0].b_id.as_str()];
+        assert!(ids.contains(&"rec_multi") && ids.contains(&"rec_conflict"));
+
+        // Heading boundary regression: anchor on a `##` heading directly after a prohibitive line
+        // must NOT pull the previous section's line backward across the heading.
+        let heading_doc = "## Legacy\nNever use `legacy_foo`.\n## invoice_sync_worker\nAlways run it on startup.\n";
+        let (proh, pres) = anchor_polarity("Rules", heading_doc, "sym:invoice_sync_worker");
+        assert!(!proh && pres, "heading crossed backward: proh={proh} pres={pres}");
     }
 }

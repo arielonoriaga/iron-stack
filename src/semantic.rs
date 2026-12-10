@@ -10,24 +10,83 @@ const MAGIC: &[u8; 8] = b"IRONSEM1";
 const MAX_SEMANTIC_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_COSINE_SCORE: f32 = 0.16;
 
-/// Generic bilingual (EN/ES) software-engineering concept clusters so conceptual
-/// queries ("billing retry" / "reintento factura") share semantic dimensions
-/// without external models or cloud APIs.
+/// Generic bilingual (EN/ES) software-engineering & domain concept clusters so conceptual
+/// queries ("billing retry" / "reintento factura", "guardar partida" / "save game") share
+/// semantic dimensions without external models or cloud APIs.
 const CONCEPT_GROUPS: &[(&str, &[&str])] = &[
+    // Core engineering & distributed systems
     ("concept:retry", &["retry", "retries", "backoff", "jitter", "reintento", "reintentar", "exponential", "idempotent", "idempotency"]),
-    ("concept:auth", &["auth", "authentication", "authorization", "jwt", "oauth", "pkce", "jwks", "token", "login", "session", "sesion", "rbac", "permission", "permiso", "autenticacion"]),
-    ("concept:lock", &["lock", "deadlock", "mutex", "advisory", "concurrency", "concurrent", "race", "contencion", "bloqueo", "flock"]),
-    ("concept:billing", &["billing", "invoice", "invoicing", "payment", "payments", "checkout", "refund", "ledger", "settlement", "factura", "facturacion", "comprobante", "cobro", "pago"]),
-    ("concept:cache", &["cache", "redis", "ttl", "evict", "eviction", "memoize", "invalidation", "stale"]),
-    ("concept:deploy", &["deploy", "deployment", "rollout", "release", "systemd", "docker", "container", "vps", "nginx", "restart", "despliegue"]),
-    ("concept:test", &["test", "tests", "testing", "flake", "flaky", "assert", "assertion", "mock", "stub", "fixture", "regression", "prueba"]),
-    ("concept:db", &["database", "sql", "sqlite", "postgres", "postgresql", "fts", "fts5", "wal", "migration", "migracion", "schema", "query", "index", "vacuum", "checkpoint"]),
-    ("concept:security", &["security", "csrf", "xss", "symlink", "toctou", "injection", "secret", "credential", "redact", "rebinding", "csp", "seguridad"]),
-    ("concept:graph", &["graph", "node", "edge", "link", "anchor", "cluster", "bubble", "zone", "constellation", "grafo", "nodo"]),
-    ("concept:perf", &["perf", "performance", "latency", "throughput", "flamegraph", "profile", "bottleneck", "memory", "oom", "cpu", "rendimiento", "latencia"]),
-    ("concept:queue", &["queue", "worker", "outbox", "dlq", "webhook", "job", "async", "cola", "requeue"]),
-    ("concept:tenant", &["tenant", "tenancy", "isolation", "company", "org", "scope", "aislamiento"]),
-    ("concept:backup", &["backup", "snapshot", "restore", "archive", "respaldo", "copia"]),
+    ("concept:auth", &["auth", "authentication", "authorization", "jwt", "oauth", "pkce", "jwks", "token", "login", "logout", "session", "sesion", "rbac", "permission", "permiso", "autenticacion", "acceso"]),
+    ("concept:lock", &["lock", "deadlock", "mutex", "advisory", "concurrency", "concurrent", "race", "contencion", "bloqueo", "flock", "concurrencia"]),
+    ("concept:billing", &["billing", "invoice", "invoicing", "payment", "payments", "checkout", "refund", "ledger", "settlement", "factura", "facturacion", "comprobante", "cobro", "cobrar", "pago", "pagar", "arca", "afip", "suscripcion", "subscription"]),
+    ("concept:cache", &["cache", "redis", "ttl", "evict", "eviction", "memoize", "invalidation", "stale", "caducado"]),
+    ("concept:deploy", &["deploy", "deployment", "rollout", "release", "systemd", "docker", "container", "vps", "nginx", "restart", "despliegue", "publicar", "produccion", "prod"]),
+    ("concept:test", &["test", "tests", "testing", "flake", "flaky", "assert", "assertion", "mock", "stub", "fixture", "regression", "prueba", "pruebas", "unit", "e2e", "spec"]),
+    ("concept:db", &["database", "db", "sql", "sqlite", "postgres", "postgresql", "fts", "fts5", "wal", "migration", "migracion", "schema", "esquema", "query", "consulta", "index", "indice", "vacuum", "checkpoint", "tabla", "table"]),
+    ("concept:security", &["security", "csrf", "xss", "symlink", "toctou", "injection", "secret", "secreto", "credential", "credencial", "redact", "rebinding", "csp", "seguridad", "cors", "tls", "ssl", "cert", "certificado"]),
+    ("concept:graph", &["graph", "node", "edge", "link", "anchor", "cluster", "bubble", "zone", "constellation", "grafo", "nodo", "enlace", "arista", "ancla"]),
+    ("concept:perf", &["perf", "performance", "latency", "throughput", "flamegraph", "profile", "perfil", "bottleneck", "memory", "memoria", "oom", "cpu", "rendimiento", "latencia", "lento", "slow", "fast", "rapido"]),
+    ("concept:queue", &["queue", "worker", "outbox", "dlq", "webhook", "job", "async", "cola", "requeue", "background", "asincrono"]),
+    ("concept:tenant", &["tenant", "tenancy", "isolation", "company", "empresa", "org", "scope", "aislamiento", "sucursal", "branch", "comercio", "merchant"]),
+    ("concept:backup", &["backup", "snapshot", "restore", "restaurar", "archive", "archivo", "respaldo", "copia"]),
+    // CRUD & data lifecycle
+    ("concept:save", &["save", "persist", "store", "write", "guardar", "guardado", "escribir", "grabar", "almacenar"]),
+    ("concept:load", &["load", "read", "fetch", "open", "cargar", "leer", "abrir", "obtener", "traer"]),
+    ("concept:create", &["create", "insert", "add", "new", "spawn", "crear", "nuevo", "agregar", "insertar", "alta"]),
+    ("concept:update", &["update", "edit", "modify", "patch", "mutate", "actualizar", "editar", "modificar", "cambiar"]),
+    ("concept:delete", &["delete", "remove", "drop", "purge", "prune", "clean", "borrar", "eliminar", "quitar", "limpiar", "baja"]),
+    ("concept:search", &["search", "find", "lookup", "filter", "match", "buscar", "busqueda", "filtrar", "encontrar"]),
+    ("concept:sync", &["sync", "synchronize", "replicate", "mirror", "reconcile", "sincronizar", "espejo", "conciliar", "reconciliacion"]),
+    ("concept:import", &["import", "ingest", "hydrate", "seed", "bootstrap", "importar", "ingestar", "hidratar"]),
+    ("concept:export", &["export", "dump", "download", "descargar", "exportar", "csv", "xlsx", "pdf"]),
+    ("concept:parse", &["parse", "parser", "lexer", "tokenize", "ast", "regex", "decode", "deserialize", "parsear", "decodificar"]),
+    ("concept:format", &["format", "serialize", "encode", "render", "template", "plantilla", "formatear", "renderizar"]),
+    // Networking, APIs & protocols
+    ("concept:http", &["http", "https", "rest", "endpoint", "route", "ruta", "handler", "middleware", "header", "status", "proxy", "upstream"]),
+    ("concept:realtime", &["websocket", "ws", "sse", "stream", "streaming", "pubsub", "broadcast", "event", "evento", "push", "live", "vivo"]),
+    ("concept:rpc", &["mcp", "rpc", "jsonrpc", "stdio", "ipc", "socket", "protocol", "protocolo", "handshake"]),
+    ("concept:ratelimit", &["ratelimit", "throttle", "quota", "limit", "limite", "cap", "tope", "429", "budget", "presupuesto"]),
+    ("concept:timeout", &["timeout", "deadline", "hang", "hung", "stall", "stalled", "freeze", "frozen", "tildado", "colgado", "espera"]),
+    ("concept:offline", &["offline", "reconnect", "disconnect", "network", "red", "wifi", "internet", "desconectado", "conexion"]),
+    // Errors, observability & debugging
+    ("concept:error", &["error", "fail", "failure", "panic", "crash", "exception", "bug", "defect", "fallo", "falla", "roto", "broken"]),
+    ("concept:log", &["log", "logs", "logging", "trace", "tracing", "telemetry", "telemetria", "metric", "metrics", "metrica", "audit", "auditoria"]),
+    ("concept:alert", &["alert", "alerta", "alarm", "notify", "notification", "notificacion", "warning", "aviso", "pager", "healthcheck"]),
+    ("concept:debug", &["debug", "repro", "reproduce", "bisect", "inspect", "diagnose", "diagnostic", "depurar", "investigar", "traza"]),
+    ("concept:drift", &["drift", "outdated", "obsolete", "superseded", "contradiction", "conflict", "desactualizado", "obsoleto", "conflicto"]),
+    // Git, CI & developer workflow
+    ("concept:git", &["git", "commit", "sha", "branch", "rama", "merge", "rebase", "worktree", "diff", "patch", "stash", "tag"]),
+    ("concept:pr", &["pr", "pullrequest", "review", "reviewer", "revision", "approve", "verdict", "veredicto", "feedback", "lint", "clippy"]),
+    ("concept:build", &["build", "compile", "cargo", "rustc", "linker", "bundle", "artifact", "binary", "binario", "compilar", "empaquetar"]),
+    ("concept:ci", &["ci", "pipeline", "workflow", "github", "actions", "hook", "hooks", "gancho", "precommit", "check"]),
+    ("concept:config", &["config", "configuration", "settings", "env", "dotenv", "infisical", "flag", "feature", "configuracion", "ajuste", "opcion"]),
+    ("concept:install", &["install", "installer", "setup", "uninstall", "upgrade", "instalar", "instalador", "desinstalar", "actualizar"]),
+    ("concept:cron", &["cron", "schedule", "scheduler", "timer", "periodic", "nightly", "sleep", "daemon", "servicio", "programado"]),
+    ("concept:ssh", &["ssh", "remote", "host", "hub", "tailscale", "tunnel", "remoto", "servidor", "desktop", "laptop"]),
+    // Filesystem & OS
+    ("concept:fs", &["file", "archivo", "path", "ruta", "dir", "directory", "folder", "carpeta", "disk", "disco", "atomic", "rename", "fd"]),
+    ("concept:process", &["process", "proceso", "pid", "spawn", "kill", "signal", "pty", "terminal", "shell", "bash", "tmux"]),
+    // Frontend, UI & UX
+    ("concept:ui", &["ui", "ux", "layout", "modal", "drawer", "dialog", "button", "boton", "form", "formulario", "menu", "sidebar", "vista", "pantalla"]),
+    ("concept:style", &["css", "style", "theme", "tema", "dark", "light", "color", "font", "fuente", "responsive", "mobile", "movil", "viewport"]),
+    ("concept:render", &["canvas", "webgl", "shader", "gpu", "frame", "fps", "animation", "animacion", "transition", "scroll", "dom", "focus"]),
+    ("concept:i18n", &["i18n", "l10n", "locale", "translation", "traduccion", "language", "idioma", "amharic", "oromo", "spanish", "english"]),
+    // AI, agents & skills
+    ("concept:agent", &["agent", "agente", "subagent", "swarm", "coordinator", "claude", "codex", "antigravity", "cursor", "opencode", "skill", "prompt"]),
+    ("concept:context", &["context", "contexto", "token", "tokens", "compact", "compaction", "summary", "resumen", "transcript", "retrieval", "recall"]),
+    ("concept:ranking", &["rank", "ranking", "score", "puntaje", "bm25", "rrf", "cosine", "coseno", "tfidf", "vector", "embedding", "semantic", "hebbian"]),
+    // Commerce, POS & accounting domain
+    ("concept:product", &["product", "producto", "catalog", "catalogo", "sku", "barcode", "variant", "variante", "recipe", "receta", "combo", "promo"]),
+    ("concept:inventory", &["inventory", "inventario", "stock", "existencia", "warehouse", "deposito", "lot", "lote", "count", "recuento"]),
+    ("concept:price", &["price", "precio", "cost", "costo", "discount", "descuento", "margin", "margen", "wholesale", "mayorista", "reprice", "aumento"]),
+    ("concept:sale", &["sale", "venta", "ventas", "order", "pedido", "cart", "carrito", "pos", "mostrador", "ticket", "receipt", "recibo", "print", "imprimir"]),
+    ("concept:cash", &["cash", "efectivo", "caja", "shift", "turno", "cierre", "variance", "diferencia", "faltante", "egreso", "ingreso", "gasto"]),
+    ("concept:customer", &["customer", "client", "cliente", "debt", "deuda", "credit", "credito", "corriente", "saldo", "loyalty", "puntos", "lead", "prospect"]),
+    ("concept:booking", &["booking", "appointment", "agenda", "calendar", "calendario", "cita", "reserva", "recordatorio", "reminder"]),
+    ("concept:delivery", &["delivery", "shipping", "envio", "cadete", "cadeteria", "pickup", "retiro", "address", "direccion", "storefront", "tienda"]),
+    ("concept:messaging", &["whatsapp", "wsp", "telegram", "email", "correo", "sms", "chat", "audio", "transcribe", "transcripcion", "mensaje"]),
+    // Games & media domain
+    ("concept:game", &["game", "juego", "partida", "round", "ronda", "bet", "apuesta", "wager", "rtp", "rng", "crash", "reel", "slot", "bonus", "spine", "atlas", "sprite", "vfx", "sfx"]),
 ];
 
 fn fnv1a_hash(bytes: &[u8]) -> u64 {
@@ -83,8 +142,54 @@ fn fold_diacritic(ch: char) -> char {
     }
 }
 
-fn normalize_word(w: &str) -> String {
+pub fn normalize_term(w: &str) -> String {
     w.chars().map(fold_diacritic).collect()
+}
+
+/// Lightweight deterministic bilingual (EN/ES) single-pass suffix stemmer.
+/// Preserves short stems (>= 4 chars for long suffixes, >= 3 otherwise).
+pub fn stem_word(word: &str) -> String {
+    let w = normalize_term(word);
+    if w.len() < 5 {
+        return w;
+    }
+    const LONG_SUFFIXES: &[&str] = &[
+        "aciones", "amientos", "imientos", "abilidad", "izacion",
+        "amiento", "imiento", "iciones", "idades", "mente", "ation", "ition",
+        "ments", "ating", "izing", "ising", "iendo", "ando", "acion", "icion",
+        "idad", "ness", "ment", "able", "ible", "tion", "sion", "ings",
+    ];
+    for suf in LONG_SUFFIXES {
+        if let Some(stem) = w.strip_suffix(suf)
+            && stem.len() >= 4
+        {
+            return stem.to_owned();
+        }
+    }
+    if let Some(stem) = w.strip_suffix("ies")
+        && stem.len() >= 3
+    {
+        return format!("{stem}y");
+    }
+    const SHORT_SUFFIXES: &[&str] = &["ing", "ers", "ed", "es", "er", "ar", "ir", "os", "as"];
+    for suf in SHORT_SUFFIXES {
+        if let Some(stem) = w.strip_suffix(suf)
+            && stem.len() >= 4
+        {
+            return stem.to_owned();
+        }
+    }
+    if let Some(stem) = w.strip_suffix('s')
+        && !w.ends_with("ss")
+        && stem.len() >= 4
+    {
+        return stem.to_owned();
+    }
+    w
+}
+
+pub fn is_stopword(w: &str) -> bool {
+    STOPWORDS.contains(&w)
 }
 
 fn add_feature(vec: &mut [f32; SEMANTIC_DIM], key: &str, weight: f32) {
@@ -108,13 +213,16 @@ fn add_tokens(vec: &mut [f32; SEMANTIC_DIM], text: &str, base_weight: f32) {
         std::collections::HashMap::new();
 
     for raw in tokens.iter().take(800) {
-        let word = normalize_word(raw);
+        let word = normalize_term(raw);
         if word.len() < 2 || STOPWORDS.contains(&word.as_str()) {
             continue;
         }
+        let stem = stem_word(&word);
         *tf.entry(word.clone()).or_insert(0) += 1;
         for (concept, members) in CONCEPT_GROUPS {
-            if members.contains(&word.as_str()) {
+            if members.contains(&word.as_str())
+                || (stem != word && members.contains(&stem.as_str()))
+            {
                 *concept_tf.entry(*concept).or_insert(0) += 1;
             }
         }
@@ -124,6 +232,10 @@ fn add_tokens(vec: &mut [f32; SEMANTIC_DIM], text: &str, base_weight: f32) {
         let sublinear = 1.0 + (*count as f32).ln();
         let w = base_weight * sublinear;
         add_feature(vec, &format!("w:{word}"), w * 1.4);
+        let stem = stem_word(word);
+        if stem != *word {
+            add_feature(vec, &format!("s:{stem}"), w * 0.85);
+        }
 
         let chars: Vec<char> = word.chars().collect();
         if chars.len() >= 4 {
@@ -196,30 +308,14 @@ fn decode_source_type(b: u8) -> &'static str {
     }
 }
 
-pub fn rebuild_index(db: &Path, store: &Store) -> Result<usize> {
-    let Some(path) = sidecar_path(db, "semantic.idx") else {
-        return Ok(0);
-    };
-    let mut entries = Vec::new();
-    for source_type in ["markdown", "iron"] {
-        for rec in store.list_records(source_type, &[])? {
-            let vector = embed_text(&rec.title, &rec.content);
-            entries.push(SemanticEntry {
-                id: rec.id,
-                project: rec.project,
-                source_type: rec.source_type,
-                vector,
-            });
-        }
-    }
-
+fn write_entries(path: &Path, entries: &[SemanticEntry]) -> Result<usize> {
     let count = entries.len();
     let mut buf = Vec::with_capacity(16 + count.min(30_000) * (64 + SEMANTIC_DIM * 4));
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&(SEMANTIC_DIM as u32).to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes()); // patched with actual written count below
     let mut written = 0u32;
-    for e in &entries {
+    for e in entries {
         let id_b = e.id.as_bytes();
         let proj_b = e.project.as_bytes();
         ensure!(id_b.len() <= u16::MAX as usize && proj_b.len() <= u16::MAX as usize);
@@ -238,9 +334,98 @@ pub fn rebuild_index(db: &Path, store: &Store) -> Result<usize> {
         written += 1;
     }
     buf[12..16].copy_from_slice(&written.to_le_bytes());
-
-    write_private_atomic(&path, &buf, "semantic index")?;
+    write_private_atomic(path, &buf, "semantic index")?;
     Ok(written as usize)
+}
+
+pub fn rebuild_index(db: &Path, store: &Store) -> Result<usize> {
+    let Some(path) = sidecar_path(db, "semantic.idx") else {
+        return Ok(0);
+    };
+    let mut entries = Vec::new();
+    for source_type in ["markdown", "iron"] {
+        for rec in store.list_records(source_type, &[])? {
+            let vector = embed_text(&rec.title, &rec.content);
+            entries.push(SemanticEntry {
+                id: rec.id,
+                project: rec.project,
+                source_type: rec.source_type,
+                vector,
+            });
+        }
+    }
+    write_entries(&path, &entries)
+}
+
+/// Incrementally updates or appends a single record in `semantic.idx` so newly
+/// remembered notes participate in semantic RRF immediately without waiting for `sleep`.
+pub fn upsert_entry(
+    db: &Path,
+    id: &str,
+    project: &str,
+    source_type: &str,
+    title: &str,
+    content: &str,
+) -> Result<usize> {
+    let Some(path) = sidecar_path(db, "semantic.idx") else {
+        return Ok(0);
+    };
+    let mut entries = load_entries(db)?;
+    let vector = embed_text(title, content);
+    if let Some(existing) = entries.iter_mut().find(|e| e.id == id) {
+        existing.project = project.to_owned();
+        existing.source_type = source_type.to_owned();
+        existing.vector = vector;
+    } else {
+        entries.push(SemanticEntry {
+            id: id.to_owned(),
+            project: project.to_owned(),
+            source_type: source_type.to_owned(),
+            vector,
+        });
+    }
+    write_entries(&path, &entries)
+}
+
+/// Scores a candidate `(title, content)` against existing entries in `semantic.idx`
+/// within the same project (or global `*`) and returns near-duplicates above `min_cosine`.
+pub fn find_near_duplicates(
+    db: &Path,
+    title: &str,
+    content: &str,
+    project: &str,
+    exclude_id: &str,
+    min_cosine: f32,
+    limit: usize,
+) -> Result<Vec<(String, f32)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let entries = load_entries(db)?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let candidate = embed_text(title, content);
+    let c_norm: f32 = candidate.iter().map(|x| x * x).sum();
+    if c_norm <= 1e-12 {
+        return Ok(Vec::new());
+    }
+    let mut scored = Vec::new();
+    for e in &entries {
+        if e.id == exclude_id {
+            continue;
+        }
+        if e.project != project && e.project != "*" && project != "*" {
+            continue;
+        }
+        let sim = dot(&candidate, &e.vector);
+        if sim >= min_cosine {
+            scored.push((e.id.clone(), sim));
+        }
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(limit);
+    Ok(scored)
 }
 
 fn load_entries(db: &Path) -> Result<Vec<SemanticEntry>> {
@@ -429,5 +614,82 @@ mod tests {
         bad.extend_from_slice(&100_000u32.to_le_bytes());
         std::fs::write(&path, &bad).unwrap();
         assert!(load_entries(&db).is_err());
+    }
+
+    #[test]
+    fn upsert_entry_enables_immediate_bilingual_search_and_near_duplicate_detection() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("memory.db");
+        let _store = Store::open(&db, true).unwrap();
+
+        let n = upsert_entry(
+            &db,
+            "mem_pos_print",
+            "ez-commerce",
+            "iron",
+            "POS receipt printing offline fallback",
+            "Cache pending sales tickets locally so checkout printing works without internet.",
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+
+        // Bilingual Spanish query with zero exact keyword overlap matches immediately via expanded clusters
+        let hits = search_semantic(
+            &db,
+            "imprimir ticket mostrador sin conexion",
+            Some("ez-commerce"),
+            true,
+            &[],
+            5,
+        )
+        .unwrap();
+        assert!(!hits.is_empty(), "expected immediate bilingual hit after upsert");
+        assert_eq!(hits[0].0, "mem_pos_print");
+
+        // Near-duplicate check detects semantically overlapping candidate
+        let dupes = find_near_duplicates(
+            &db,
+            "Offline POS ticket printing",
+            "Keep pending sales tickets cached locally for checkout printing when offline.",
+            "ez-commerce",
+            "mem_new_candidate",
+            0.35,
+            3,
+        )
+        .unwrap();
+        assert!(!dupes.is_empty(), "expected near-duplicate match");
+        assert_eq!(dupes[0].0, "mem_pos_print");
+        assert!(dupes[0].1 >= 0.35);
+
+        // Unrelated topic stays below threshold
+        let unrelated = find_near_duplicates(
+            &db,
+            "CSS dark mode palette",
+            "Use OKLCH tokens for accessible contrast ratios in the sidebar.",
+            "ez-commerce",
+            "mem_css",
+            0.35,
+            3,
+        )
+        .unwrap();
+        assert!(unrelated.is_empty(), "unrelated={unrelated:?}");
+
+        // Corrupt semantic.idx fails safe without being overwritten by upsert_entry
+        let idx_path = tmp.path().join("semantic.idx");
+        std::fs::write(&idx_path, b"BAD_MAGIC_CORRUPT_HEADER").unwrap();
+        let err = upsert_entry(
+            &db,
+            "mem_after_corrupt",
+            "ez-commerce",
+            "iron",
+            "New note",
+            "Should not truncate corrupt semantic.idx",
+        );
+        assert!(err.is_err(), "expected upsert_entry to fail on corrupt index");
+        assert_eq!(
+            std::fs::read(&idx_path).unwrap(),
+            b"BAD_MAGIC_CORRUPT_HEADER",
+            "corrupt semantic.idx must not be overwritten"
+        );
     }
 }

@@ -219,12 +219,58 @@ pub fn remember(db: &Path, req: RememberRequest) -> Result<Value> {
     };
     let (duplicate, superseded, related_memories) =
         store.insert_native_and_autolink(&record, &req.supersedes)?;
+    let mut similar_existing = Vec::new();
+    if !duplicate {
+        if let Ok(dupes) = crate::semantic::find_near_duplicates(
+            db,
+            &record.title,
+            &record.content,
+            &record.project,
+            &record.id,
+            0.35,
+            3,
+        ) {
+            for (dup_id, sim) in dupes {
+                if req.supersedes.contains(&dup_id) {
+                    continue;
+                }
+                if store
+                    .record_signal(&dup_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned))
+                    .as_deref()
+                    == Some("superseded")
+                {
+                    continue;
+                }
+                if let Ok(Some(existing)) = store.get(&dup_id) {
+                    similar_existing.push(json!({
+                        "id": dup_id,
+                        "title": existing.title,
+                        "similarity": (sim * 100.0).round() / 100.0,
+                    }));
+                }
+            }
+        }
+        let _ = crate::semantic::upsert_entry(
+            db,
+            &record.id,
+            &record.project,
+            &record.source_type,
+            &record.title,
+            &record.content,
+        );
+    }
     let mut out = json!({"id": id, "saved": true, "duplicate": duplicate});
     if !superseded.is_empty() {
         out["superseded"] = json!(superseded);
     }
     if !related_memories.is_empty() {
         out["related_memories"] = json!(related_memories);
+    }
+    if !similar_existing.is_empty() {
+        out["similar_existing"] = json!(similar_existing);
     }
     Ok(out)
 }
@@ -866,6 +912,79 @@ mod tests {
         assert_eq!(
             Store::open(&blocked_db, false).unwrap().stats().unwrap()["records"],
             0
+        );
+    }
+
+    #[test]
+    fn remember_upserts_semantic_index_immediately_and_warns_on_near_duplicates() {
+        let temporary = TempDir::new().unwrap();
+        let db = temporary.path().join("iron.db");
+
+        let first = remember(
+            &db,
+            RememberRequest {
+                title: "Advisory lock ordering in billing".into(),
+                content: "Always acquire advisory locks in ascending account ID order to prevent deadlocks.".into(),
+                project: "ez-commerce".into(),
+                kind: Some("gotcha".into()),
+                agent: Some("iron-dev".into()),
+                supersedes: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(first["saved"], true);
+        assert!(first.get("similar_existing").is_none());
+
+        // Immediately searchable via bilingual semantic query without running sleep
+        let sem = crate::semantic::search_semantic(
+            &db,
+            "bloqueo concurrencia facturacion",
+            Some("ez-commerce"),
+            true,
+            &[],
+            5,
+        )
+        .unwrap();
+        assert!(!sem.is_empty(), "newly remembered note must be in semantic.idx");
+        assert_eq!(sem[0].0, first["id"].as_str().unwrap());
+
+        // Saving a closely overlapping note triggers `similar_existing` warning
+        let second = remember(
+            &db,
+            RememberRequest {
+                title: "Prevent billing advisory lock deadlocks".into(),
+                content: "Acquire advisory locks sorted by account ID in billing transactions to avoid deadlocks.".into(),
+                project: "ez-commerce".into(),
+                kind: Some("note".into()),
+                agent: Some("iron-dev".into()),
+                supersedes: Vec::new(),
+            },
+        )
+        .unwrap();
+        let similar = second["similar_existing"]
+            .as_array()
+            .expect("expected similar_existing warning");
+        assert_eq!(similar[0]["id"], first["id"]);
+        assert!(similar[0]["similarity"].as_f64().unwrap() >= 0.35);
+
+        // Explicitly superseding `first` and `second` must NOT warn about those superseded IDs
+        let first_id = first["id"].as_str().unwrap().to_owned();
+        let second_id = second["id"].as_str().unwrap().to_owned();
+        let third = remember(
+            &db,
+            RememberRequest {
+                title: "Updated billing advisory lock ordering".into(),
+                content: "Always acquire billing advisory locks in ascending account ID order to prevent deadlocks (v2).".into(),
+                project: "ez-commerce".into(),
+                kind: Some("gotcha".into()),
+                agent: Some("iron-dev".into()),
+                supersedes: vec![first_id.clone(), second_id.clone()],
+            },
+        )
+        .unwrap();
+        assert!(
+            third.get("similar_existing").is_none(),
+            "superseded IDs must be excluded from similar_existing: {third:?}"
         );
     }
 }

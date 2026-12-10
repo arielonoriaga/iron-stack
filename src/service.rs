@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::{
@@ -13,6 +13,177 @@ use serde_json::{Value, json};
 
 const RRF_K: f64 = 60.0;
 const NINETY_DAYS_MS: i64 = 90 * 86_400 * 1_000;
+const COVERAGE_WINDOW_LINES: usize = 6;
+const COVERAGE_WINDOW_STEP: usize = 3;
+
+fn normalized_query_terms(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut terms = Vec::new();
+    for tok in semantic::split_identifier_tokens(query) {
+        let norm = semantic::normalize_term(&tok);
+        if norm.len() < 2 || semantic::is_stopword(&norm) {
+            continue;
+        }
+        if seen.insert(norm.clone()) {
+            terms.push(norm);
+        }
+    }
+    terms
+}
+
+fn line_terms(line: &str) -> Vec<String> {
+    semantic::split_identifier_tokens(line)
+        .into_iter()
+        .map(|t| semantic::normalize_term(&t))
+        .filter(|t| t.len() >= 2 && !semantic::is_stopword(t))
+        .collect()
+}
+
+/// Computes peak localized query-term coverage in `[0.0, 1.0]` across `title` and
+/// 6-non-empty-line sliding windows (step 3, reset on Markdown `#` headings) using
+/// a `u128` bitmask fast path (falling back to a reference `Vec<bool>` when > 128 terms).
+/// Returns `None` for single-term queries where localized co-occurrence is vacuous.
+pub fn window_section_coverage(title: &str, content: &str, query: &str) -> Option<f64> {
+    let q_terms = normalized_query_terms(query);
+    if q_terms.len() < 2 {
+        return None;
+    }
+    if q_terms.len() <= 128 {
+        Some(window_section_coverage_u128(title, content, &q_terms))
+    } else {
+        Some(window_section_coverage_slow(title, content, &q_terms))
+    }
+}
+
+fn window_section_coverage_u128(title: &str, content: &str, q_terms: &[String]) -> f64 {
+    let total = q_terms.len() as f64;
+    let term_bits: HashMap<&str, u128> = q_terms
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), 1u128 << i))
+        .collect();
+    let mut stem_bits: HashMap<String, u128> = HashMap::new();
+    for (i, q) in q_terms.iter().enumerate() {
+        if q.len() >= 4 {
+            *stem_bits.entry(semantic::stem_word(q)).or_insert(0) |= 1u128 << i;
+        }
+    }
+    let mut memo: HashMap<String, u128> = HashMap::new();
+    let mut mask_of = |line: &str| -> u128 {
+        let mut mask = 0u128;
+        for tok in line_terms(line) {
+            if let Some(&cached) = memo.get(&tok) {
+                mask |= cached;
+            } else {
+                let mut bit = term_bits.get(tok.as_str()).copied().unwrap_or(0);
+                if tok.len() >= 4 {
+                    let stem = semantic::stem_word(&tok);
+                    if let Some(&sbit) = stem_bits.get(&stem) {
+                        bit |= sbit;
+                    }
+                }
+                memo.insert(tok, bit);
+                mask |= bit;
+            }
+        }
+        mask
+    };
+
+    let mut best_bits = mask_of(title).count_ones();
+    let mut section_masks: Vec<u128> = Vec::new();
+    let flush_section = |masks: &mut Vec<u128>, best: &mut u32| {
+        if masks.is_empty() {
+            return;
+        }
+        if masks.len() <= COVERAGE_WINDOW_LINES {
+            let combined = masks.iter().fold(0u128, |acc, &m| acc | m);
+            *best = (*best).max(combined.count_ones());
+        } else {
+            let mut start = 0usize;
+            while start < masks.len() {
+                let end = (start + COVERAGE_WINDOW_LINES).min(masks.len());
+                let combined = masks[start..end].iter().fold(0u128, |acc, &m| acc | m);
+                *best = (*best).max(combined.count_ones());
+                if end == masks.len() {
+                    break;
+                }
+                start += COVERAGE_WINDOW_STEP;
+            }
+        }
+        masks.clear();
+    };
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            flush_section(&mut section_masks, &mut best_bits);
+            section_masks.push(mask_of(trimmed));
+        } else {
+            section_masks.push(mask_of(trimmed));
+        }
+    }
+    flush_section(&mut section_masks, &mut best_bits);
+    (best_bits as f64 / total).clamp(0.0, 1.0)
+}
+
+fn window_section_coverage_slow(title: &str, content: &str, q_terms: &[String]) -> f64 {
+    let total = q_terms.len();
+    let q_stems: Vec<String> = q_terms.iter().map(|q| semantic::stem_word(q)).collect();
+    let eval_slice = |lines: &[&str]| -> usize {
+        let mut matched = vec![false; total];
+        for line in lines {
+            for tok in line_terms(line) {
+                let stem = semantic::stem_word(&tok);
+                for (idx, q) in q_terms.iter().enumerate() {
+                    if !matched[idx]
+                        && (tok == *q || (tok.len() >= 4 && q.len() >= 4 && stem == q_stems[idx]))
+                    {
+                        matched[idx] = true;
+                    }
+                }
+            }
+        }
+        matched.into_iter().filter(|&b| b).count()
+    };
+
+    let mut best = eval_slice(&[title]);
+    let mut section: Vec<&str> = Vec::new();
+    let flush = |sec: &mut Vec<&str>, best: &mut usize| {
+        if sec.is_empty() {
+            return;
+        }
+        if sec.len() <= COVERAGE_WINDOW_LINES {
+            *best = (*best).max(eval_slice(sec));
+        } else {
+            let mut start = 0usize;
+            while start < sec.len() {
+                let end = (start + COVERAGE_WINDOW_LINES).min(sec.len());
+                *best = (*best).max(eval_slice(&sec[start..end]));
+                if end == sec.len() {
+                    break;
+                }
+                start += COVERAGE_WINDOW_STEP;
+            }
+        }
+        sec.clear();
+    };
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            flush(&mut section, &mut best);
+        }
+        section.push(trimmed);
+    }
+    flush(&mut section, &mut best);
+    (best as f64 / total as f64).clamp(0.0, 1.0)
+}
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -162,12 +333,23 @@ pub fn search_with_archive(
     let mut fts_ranks: HashMap<String, usize> = HashMap::new();
     let mut max_fts_score: f64 = 1.0;
 
-    for (idx, hit) in fts_hits.iter().enumerate() {
+    for (idx, mut hit) in fts_hits.iter().cloned().enumerate() {
+        // Apply localized 6-line sliding-window section coverage (cobertura^2) on curated
+        // hits for multi-term queries so focused notes beat giant docs with scattered terms.
+        if matches!(hit.source_type.as_str(), "markdown" | "iron")
+            && let Ok(Some(rec)) = store.get(&hit.id)
+            && let Some(cov) = window_section_coverage(&rec.title, &rec.content, &req.query)
+        {
+            hit.score *= 0.25 + 0.75 * cov * cov;
+            if cov >= 0.8 {
+                hit.evidence.push(format!("window:{cov:.2}"));
+            }
+        }
         if hit.score > max_fts_score {
             max_fts_score = hit.score;
         }
         fts_ranks.insert(hit.id.clone(), idx + 1);
-        fused.insert(hit.id.clone(), hit.clone());
+        fused.insert(hit.id.clone(), hit);
     }
 
     // 1. Optional Hybrid Semantic RRF on curated records (strictly honoring role/project/source)
@@ -376,4 +558,104 @@ pub fn related(store: &Store, req: RelatedRequest) -> Result<Value> {
             .collect::<std::result::Result<Vec<_>, _>>()?,
         budget,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ImportBatch, MemoryRecord};
+    use tempfile::TempDir;
+
+    #[test]
+    fn u128_window_coverage_matches_slow_reference_and_favors_localized_matches() {
+        let query = "billing webhook retry deadlock";
+        let q_terms = normalized_query_terms(query);
+        let focused = "## Billing Webhooks\nAvoid deadlock on billing webhook retry workers by locking in ID order.\n";
+        let scattered = "## Billing\nBilling invoices run hourly.\n\n## Webhooks\nWebhooks deliver JSON.\n\n## Retries\nRetry backoff uses jitter.\n\n## Concurrency\nDeadlock happens on advisory locks.\n";
+
+        let fast_f = window_section_coverage_u128("Rule", focused, &q_terms);
+        let slow_f = window_section_coverage_slow("Rule", focused, &q_terms);
+        assert!((fast_f - slow_f).abs() < 1e-9, "fast={fast_f} slow={slow_f}");
+
+        let fast_s = window_section_coverage_u128("Guide", scattered, &q_terms);
+        let slow_s = window_section_coverage_slow("Guide", scattered, &q_terms);
+        assert!((fast_s - slow_s).abs() < 1e-9, "fast={fast_s} slow={slow_s}");
+
+        assert!(fast_f > 0.95, "focused should cover all terms: {fast_f}");
+        assert!(fast_s <= 0.30, "scattered across sections should score low: {fast_s}");
+
+        // Stem-overlapping query terms must score identically across fast u128 and slow paths
+        for (sq, sdoc) in [
+            ("billing billed", "billing"),
+            ("billing billed", "bill"),
+            ("retry retrying", "retry worker"),
+        ] {
+            let st = normalized_query_terms(sq);
+            let f_val = window_section_coverage_u128("T", sdoc, &st);
+            let s_val = window_section_coverage_slow("T", sdoc, &st);
+            assert!(
+                (f_val - s_val).abs() < 1e-9,
+                "divergence on query={sq:?} doc={sdoc:?}: fast={f_val} slow={s_val}"
+            );
+        }
+
+        // End-to-end search ranking proof: focused short rule beats sprawling multi-section doc
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("memory.db");
+        let mut store = Store::open(&db, true).unwrap();
+        let mut filler = String::new();
+        for i in 0..25 {
+            filler.push_str(&format!("Line {i}: unrelated operational prose filler.\n"));
+        }
+        let sprawling = format!(
+            "## Billing\nBilling billing billing.\n{filler}\n## Webhooks\nWebhook webhook.\n{filler}\n## Retries\nRetry retry.\n{filler}\n## Locks\nDeadlock deadlock.\n"
+        );
+        store
+            .apply(&ImportBatch {
+                groups: vec!["seed".into()],
+                records: vec![
+                    MemoryRecord {
+                        id: "rec_sprawling".into(),
+                        source_group: "seed".into(),
+                        source_key: "s".into(),
+                        source_type: "markdown".into(),
+                        kind: "curated".into(),
+                        project: "acme".into(),
+                        title: "Operations manual".into(),
+                        content: sprawling,
+                        source_path: "/mem/ops.md".into(),
+                        updated_at: 1_700_000_000_000,
+                        metadata: json!({}),
+                    },
+                    MemoryRecord {
+                        id: "rec_focused".into(),
+                        source_group: "seed".into(),
+                        source_key: "f".into(),
+                        source_type: "markdown".into(),
+                        kind: "curated".into(),
+                        project: "acme".into(),
+                        title: "Worker rule".into(),
+                        content: focused.to_owned(),
+                        source_path: "/mem/rule.md".into(),
+                        updated_at: 1_700_000_000_000,
+                        metadata: json!({}),
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let res = search_with_archive(
+            &store,
+            Some(&db),
+            SearchRequest {
+                query: query.into(),
+                project: Some("acme".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let items = res["results"].as_array().unwrap();
+        assert_eq!(items[0]["id"], "rec_focused", "results={items:?}");
+    }
 }

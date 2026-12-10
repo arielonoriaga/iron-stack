@@ -6,7 +6,7 @@ input="$(cat)"
 path="$(printf '%s' "$input" | jq -r '.tool_input.file_path // empty' 2>/dev/null)"
 [ -n "$path" ] || exit 0
 case "$path" in
-  *.rs|*.ts|*.tsx) ;;
+  *.rs|*.ts|*.tsx|*.js|*.jsx|*.mts|*.mjs|*.astro|*.conf) ;;
   *) exit 0 ;;
 esac
 [ -x "$IRON_BIN" ] && [ -f "$(dirname "$IRON_DB")/graph.db" ] || exit 0
