@@ -393,6 +393,17 @@ enum GraphCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Check hexagonal/DDD layer import rules from `.iron/architecture.json` (diff-scoped by default).
+    Arch {
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        repo: Option<String>,
+        /// Scan entire files instead of only newly added git-diff lines.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -634,6 +645,12 @@ fn run_graph(db: &std::path::Path, command: GraphCommand) -> Result<()> {
         GraphCommand::Tests { files, repo, json } => {
             graph::query_tests(db, &files, repo.as_deref(), json)?
         }
+        GraphCommand::Arch {
+            files,
+            repo,
+            all,
+            json,
+        } => graph::query_arch(db, &files, repo.as_deref(), !all, json)?,
     };
     io::stdout().lock().write_all(text.as_bytes())?;
     Ok(())
