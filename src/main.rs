@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use iron_stack::{backup, drift, evolve, graph, import, intelligence, mcp, migrate, native, output, refresh, service, sleep, store::{self, Store}, ui};
+use iron_stack::{backup, drift, evolve, graph, hooks, import, install, intelligence, mcp, migrate, native, output, refresh, service, sleep, store::{self, Store}, ui};
 use serde_json::json;
 use std::{
     io::{self, Write},
@@ -42,6 +42,35 @@ enum Command {
     Evolve {
         #[command(subcommand)]
         command: EvolveCommand,
+    },
+    /// Handle agent lifecycle hooks (`iron hook pre-read` or `iron hook <agent> <event>`).
+    Hook {
+        /// Agent dialect (`claude|codex|antigravity|gemini|cursor|opencode|auto`) or shorthand event (`pre-read`).
+        first: String,
+        /// Hook event (`pre-tool-use|post-tool-use|user-prompt-submit|session-start`).
+        second: Option<String>,
+    },
+    /// Configure MCP and lifecycle hooks across installed AI coding agents.
+    Install {
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        #[arg(long)]
+        no_hooks: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+    /// Remove Iron Stack config entries or restore byte-exact `.iron.bak` backups.
+    Uninstall {
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        home: Option<PathBuf>,
     },
 }
 
@@ -680,15 +709,62 @@ fn run_service_command(db: &std::path::Path, command: Command) -> Result<Option<
         }
         Command::Memory { command: MemoryCommand::Graph { command } } => run_graph(db, command).map(|()| None),
         Command::Evolve { command } => run_evolve(db, command).map(|()| None),
+        Command::Hook { first, second } => {
+            let (agent, event) = match second {
+                Some(ev) => (first, ev),
+                None => ("auto".to_owned(), first),
+            };
+            let mut stdin = io::stdin().lock();
+            if let Some(val) = hooks::run_from_reader(db, &agent, &event, &mut stdin)? {
+                io::stdout()
+                    .lock()
+                    .write_all(output::encode(&val)?.as_bytes())?;
+            }
+            Ok(None)
+        }
         other => Ok(Some(other)),
     }
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let db = cli.db.map(Ok).unwrap_or_else(default_db)?;
-    let Some(command) = run_service_command(&db, cli.command)? else {
-        return Ok(());
-    };
+    match cli.command {
+        Command::Install {
+            agents,
+            no_hooks,
+            dry_run,
+            binary,
+            home,
+        } => {
+            let opts = build_install_options(agents, !no_hooks, dry_run, binary, home)?;
+            let result = install::run_install(&opts)?;
+            io::stdout()
+                .lock()
+                .write_all(output::encode(&result)?.as_bytes())?;
+            Ok(())
+        }
+        Command::Uninstall {
+            agents,
+            dry_run,
+            home,
+        } => {
+            let opts = build_install_options(agents, false, dry_run, None, home)?;
+            let result = install::run_uninstall(&opts)?;
+            io::stdout()
+                .lock()
+                .write_all(output::encode(&result)?.as_bytes())?;
+            Ok(())
+        }
+        command => {
+            let db = cli.db.map(Ok).unwrap_or_else(default_db)?;
+            let Some(command) = run_service_command(&db, command)? else {
+                return Ok(());
+            };
+            run_with_db(db, command)
+        }
+    }
+}
+
+fn run_with_db(db: PathBuf, command: Command) -> Result<()> {
     let result = match command {
         Command::Memory {
             command: MemoryCommand::Backup { output },
@@ -808,12 +884,51 @@ fn run(cli: Cli) -> Result<()> {
                 .context("cannot open Iron index; run memory import first")?;
             service::search_with_archive(&store, Some(&db), args.search.request(Some(args.role))?)?
         }
-        Command::Mcp { .. } | Command::Ui { .. } | Command::Evolve { .. } => unreachable!(),
+        Command::Mcp { .. }
+        | Command::Ui { .. }
+        | Command::Evolve { .. }
+        | Command::Hook { .. }
+        | Command::Install { .. }
+        | Command::Uninstall { .. } => unreachable!(),
     };
     io::stdout()
         .lock()
         .write_all(output::encode(&result)?.as_bytes())?;
     Ok(())
+}
+
+fn build_install_options(
+    agents: Vec<String>,
+    with_hooks: bool,
+    dry_run: bool,
+    binary: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<install::InstallOptions> {
+    let mut parsed_agents = Vec::new();
+    for raw in agents {
+        if raw.trim().eq_ignore_ascii_case("all") {
+            parsed_agents.extend(install::TargetAgent::ALL);
+        } else {
+            parsed_agents.push(install::TargetAgent::parse(&raw)?);
+        }
+    }
+    let home = match home {
+        Some(h) => h,
+        None => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("HOME environment variable is not set; pass --home")?,
+    };
+    let binary = match binary {
+        Some(b) => b,
+        None => std::env::current_exe().context("cannot determine current iron binary path")?,
+    };
+    Ok(install::InstallOptions {
+        home,
+        binary,
+        agents: parsed_agents,
+        with_hooks,
+        dry_run,
+    })
 }
 
 fn relabel_legacy_history_before_serving(db: &std::path::Path) {

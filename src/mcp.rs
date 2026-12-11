@@ -1,4 +1,4 @@
-use crate::{graph, intelligence, native, output, service, store::Store};
+use crate::{graph, hooks::parent, intelligence, native, output, service, store::Store};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
@@ -63,6 +63,7 @@ struct Session {
     initialized: bool,
     ready: bool,
     session_id: String,
+    client_name: String,
     reinforced_ids: HashSet<String>,
     fetched_order: Vec<String>,
 }
@@ -73,6 +74,7 @@ impl Default for Session {
             initialized: false,
             ready: false,
             session_id: format!("mcp-{}-{}", std::process::id(), intelligence::now_ms()),
+            client_name: "unknown".to_owned(),
             reinforced_ids: HashSet::new(),
             fetched_order: Vec::new(),
         }
@@ -136,10 +138,14 @@ impl Session {
             .cloned()
             .unwrap_or_else(|| json!({}));
         let result = match name {
-            "memory_remember" => native::remember(
-                db,
-                serde_json::from_value(arguments).map_err(|e| (-32602, e.to_string()))?,
-            ),
+            "memory_remember" => {
+                let mut req: native::RememberRequest =
+                    serde_json::from_value(arguments).map_err(|e| (-32602, e.to_string()))?;
+                if req.agent.is_none() && !self.client_name.is_empty() && self.client_name != "unknown" {
+                    req.agent = Some(output::prefix(&self.client_name, 64).to_owned());
+                }
+                native::remember(db, req)
+            }
             "memory_feedback" => native::feedback(
                 db,
                 serde_json::from_value(arguments).map_err(|e| (-32602, e.to_string()))?,
@@ -213,6 +219,12 @@ impl Session {
                 } else {
                     VERSIONS[0]
                 };
+                self.client_name = parent::resolve_client_name(
+                    params
+                        .get("clientInfo")
+                        .and_then(|c| c.get("name"))
+                        .and_then(Value::as_str),
+                );
                 self.initialized = true;
                 json!({"protocolVersion":version,"capabilities":{"tools":{}},
                     "serverInfo":{"name":"iron-memory","version":env!("CARGO_PKG_VERSION")}})
@@ -297,5 +309,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mcp_initialize_captures_client_name_and_defaults_remember_agent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("memory.db");
+        let store = Store::open(&db, true).unwrap();
+        let mut session = Session::default();
+
+        let init = session
+            .respond(
+                &db,
+                &store,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "codex-cli", "version": "1.0"}
+                    }
+                }),
+            )
+            .unwrap();
+        assert!(init.get("result").is_some());
+        assert_eq!(session.client_name, "codex-cli");
+
+        assert!(session
+            .respond(
+                &db,
+                &store,
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            )
+            .is_none());
+
+        let saved = session
+            .respond(
+                &db,
+                &store,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "memory_remember",
+                        "arguments": {
+                            "title": "MCP default agent check",
+                            "content": "Ensure agent defaults to resolved MCP clientInfo name.",
+                            "project": "acme"
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(saved["result"]["isError"], false);
+        let payload: Value =
+            serde_json::from_str(saved["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let rec = store.get(payload["id"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(rec.metadata["agent"], "codex-cli");
     }
 }
