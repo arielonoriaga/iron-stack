@@ -1,3 +1,4 @@
+pub mod architecture;
 pub mod axum;
 pub mod chunks;
 pub mod contracts;
@@ -91,7 +92,69 @@ pub fn refresh(db: &Path) -> Result<Value> {
 pub fn touch(db: &Path, paths: &[PathBuf]) -> Result<TouchReport> {
     let (config, config_hash) = load_config(db)?;
     let graph_db = graph_db_path(db).context("system-graph requires a durable index path")?;
-    sync::touch_paths(&config, &config_hash, &graph_db, paths)
+    let mut report = sync::touch_paths(&config, &config_hash, &graph_db, paths)?;
+    append_touch_arch_violations(&mut report, paths);
+    Ok(report)
+}
+
+fn append_touch_arch_violations(report: &mut TouchReport, paths: &[PathBuf]) {
+    let mut by_repo: std::collections::BTreeMap<PathBuf, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for p in paths {
+        if let Some(root) = architecture::find_arch_repo_root(p) {
+            let key = std::fs::canonicalize(&root).unwrap_or(root);
+            by_repo
+                .entry(key)
+                .or_default()
+                .push(p.to_string_lossy().into_owned());
+        }
+    }
+    if by_repo.is_empty() {
+        return;
+    }
+
+    let mut violations = Vec::new();
+    for (repo_root, repo_files) in by_repo {
+        if let Ok(arch_report) = architecture::check_repo_arch(&repo_root, &repo_files, true) {
+            violations.extend(arch_report.violations);
+        }
+    }
+    if violations.is_empty() {
+        return;
+    }
+
+    if let Some(obj) = report.json_value.as_object_mut() {
+        obj.insert("arch_violations".into(), json!(violations));
+    }
+
+    let existing = report.impact_text.trim_end();
+    if existing.is_empty() {
+        report.impact_text =
+            architecture::format_compact_violations("[Iron Arch Guard]", &violations, TOUCH_MAX_BYTES);
+    } else {
+        let remaining = TOUCH_MAX_BYTES.saturating_sub(existing.len() + 1);
+        if remaining >= 48 {
+            let fitted =
+                architecture::format_compact_violations("[Iron Arch Guard]", &violations, remaining);
+            if !fitted.is_empty() {
+                report.impact_text = format!("{existing}\n{fitted}");
+            }
+        } else {
+            let arch_budget = TOUCH_MAX_BYTES / 2;
+            let fitted = architecture::format_compact_violations(
+                "[Iron Arch Guard]",
+                &violations,
+                arch_budget,
+            );
+            let impact_budget = TOUCH_MAX_BYTES.saturating_sub(fitted.len() + 1);
+            let trimmed = crate::output::prefix(existing, impact_budget).trim_end();
+            report.impact_text = if trimmed.is_empty() {
+                fitted
+            } else {
+                format!("{trimmed}\n{fitted}")
+            };
+        }
+    }
 }
 
 pub fn verify(db: &Path, repo: &str, sha: Option<&str>) -> Result<Value> {
@@ -458,7 +521,7 @@ fn open_readonly_graph(db: &Path) -> Result<Option<GraphStore>> {
     GraphStore::open_readonly(&path)
 }
 
-fn resolve_repo_root_for_tests(db: &Path, repo: Option<&str>) -> Result<PathBuf> {
+fn resolve_repo_root(db: &Path, repo: Option<&str>, file_hints: &[PathBuf]) -> Result<PathBuf> {
     if let Some(name) = repo {
         let p = Path::new(name);
         if p.is_dir() {
@@ -472,10 +535,20 @@ fn resolve_repo_root_for_tests(db: &Path, repo: Option<&str>) -> Result<PathBuf>
         }
         bail!("cannot resolve repository path `{name}`");
     }
+    for hint in file_hints {
+        if let Some(root) = architecture::find_arch_repo_root(hint) {
+            return Ok(root);
+        }
+    }
     let cwd = std::env::current_dir().context("cannot determine current directory")?;
     let mut cur = cwd.as_path();
     loop {
-        if cur.join(".git").exists() {
+        if cur.join(".git").exists()
+            || cur
+                .join(architecture::ARCH_DIR_NAME)
+                .join(architecture::ARCH_CONFIG_FILE)
+                .exists()
+        {
             return Ok(cur.to_path_buf());
         }
         let Some(parent) = cur.parent() else {
@@ -491,7 +564,7 @@ pub fn query_tests(
     repo: Option<&str>,
     as_json: bool,
 ) -> Result<String> {
-    let repo_root = resolve_repo_root_for_tests(db, repo)?;
+    let repo_root = resolve_repo_root(db, repo, &[])?;
     let changed: Vec<String> = if files.is_empty() {
         tests_select::git_uncommitted_files(&repo_root)?
     } else {
@@ -505,5 +578,114 @@ pub fn query_tests(
         crate::output::encode(&tests_select::format_test_selection_json(&sel))
     } else {
         Ok(tests_select::format_test_selection_text(&sel))
+    }
+}
+
+pub fn query_arch(
+    db: &Path,
+    files: &[PathBuf],
+    repo: Option<&str>,
+    diff_only: bool,
+    as_json: bool,
+) -> Result<String> {
+    let repo_root = resolve_repo_root(db, repo, files)?;
+    let file_strs: Vec<String> = files
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let report = architecture::check_repo_arch(&repo_root, &file_strs, diff_only)?;
+    if as_json {
+        crate::output::encode(&architecture::format_arch_json(&report))
+    } else {
+        Ok(architecture::format_arch_text(&report))
+    }
+}
+
+#[cfg(test)]
+mod arch_wiring_tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    #[test]
+    fn query_arch_and_touch_arch_budget_enforcement() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("memory.db");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".iron")).unwrap();
+        std::fs::create_dir_all(repo.join("src/domain")).unwrap();
+        std::fs::write(
+            repo.join(".iron/architecture.json"),
+            r#"{"preset":"hexagonal"}"#,
+        )
+        .unwrap();
+        let domain_file = repo.join("src/domain/order.rs");
+        std::fs::write(&domain_file, "pub struct Order;\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@t.local"]);
+        git(&["config", "user.name", "t"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Add newly introduced domain -> infrastructure violation
+        std::fs::write(
+            &domain_file,
+            "use crate::infrastructure::pg::PgPool;\npub struct Order;\n",
+        )
+        .unwrap();
+
+        let text = query_arch(
+            &db,
+            std::slice::from_ref(&domain_file),
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(text.contains("src/domain/order.rs:1"), "text={text}");
+        assert!(text.contains("[domain -> infrastructure]"), "text={text}");
+
+        let json_str = query_arch(
+            &db,
+            std::slice::from_ref(&domain_file),
+            Some(&repo.display().to_string()),
+            true,
+            true,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["violation_count"], 1);
+        assert_eq!(parsed["violations"][0]["target_layer"], "infrastructure");
+
+        // Touch alert stays strictly under TOUCH_MAX_BYTES even when impact_text is already large.
+        let mut report = TouchReport {
+            impact_text: "x".repeat(TOUCH_MAX_BYTES - 10),
+            json_value: json!({ "touched": 1 }),
+        };
+        append_touch_arch_violations(&mut report, std::slice::from_ref(&domain_file));
+        assert!(
+            report.impact_text.len() <= TOUCH_MAX_BYTES,
+            "impact_text len {} exceeded TOUCH_MAX_BYTES {TOUCH_MAX_BYTES}",
+            report.impact_text.len()
+        );
+        assert!(
+            report.impact_text.contains("[Iron Arch Guard]"),
+            "impact_text={}",
+            report.impact_text
+        );
+        assert_eq!(
+            report.json_value["arch_violations"].as_array().unwrap().len(),
+            1
+        );
     }
 }
