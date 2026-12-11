@@ -2,7 +2,7 @@ pub mod budget;
 pub mod parent;
 pub mod pre_read;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,7 @@ use pre_read::{
 
 const MAX_HOOK_STDIN_BYTES: u64 = 512 * 1024;
 const MAX_HOOK_QUERY_BYTES: usize = 1_024;
+const MAX_ARCH_GUARD_BYTES: usize = 420;
 const INTERNAL_SEARCH_FETCH_BUDGET: usize = 8_192;
 const RULES_KINDS: &[&str] = &["correction", "gotcha", "decision"];
 
@@ -135,6 +136,235 @@ pub fn extract_apply_patch_paths(patch: &str) -> Vec<String> {
         }
     }
     paths
+}
+
+fn extract_apply_patch_added_lines(patch: &str) -> Vec<(String, Vec<(usize, String)>)> {
+    let mut by_file: Vec<(String, Vec<(usize, String)>)> = Vec::new();
+    let mut current_idx: Option<usize> = None;
+    let mut cur_line = 1usize;
+
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("*** Update File:")
+            .or_else(|| trimmed.strip_prefix("*** Add File:"))
+            .or_else(|| trimmed.strip_prefix("*** Move to:"))
+        {
+            let clean = rest.trim().trim_matches('"');
+            if !clean.is_empty() {
+                let idx = if let Some(pos) = by_file.iter().position(|(p, _)| p == clean) {
+                    pos
+                } else {
+                    by_file.push((clean.to_owned(), Vec::new()));
+                    by_file.len() - 1
+                };
+                current_idx = Some(idx);
+                cur_line = 1;
+            }
+            continue;
+        }
+        if trimmed.starts_with("*** Delete File:") || trimmed.starts_with("*** End Patch") {
+            current_idx = None;
+            continue;
+        }
+        if let Some(after_at) = trimmed.strip_prefix("@@") {
+            if let Some(plus_pos) = after_at.find('+') {
+                let digits: String = after_at[plus_pos + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(parsed) = digits.parse::<usize>()
+                    && parsed > 0
+                {
+                    cur_line = parsed;
+                }
+            }
+            continue;
+        }
+        if let Some(idx) = current_idx {
+            if let Some(added) = line.strip_prefix('+')
+                && !line.starts_with("+++")
+            {
+                by_file[idx].1.push((cur_line, added.to_owned()));
+                cur_line += 1;
+            } else if line.starts_with(' ') {
+                cur_line += 1;
+            }
+        }
+    }
+
+    by_file.retain(|(_, lines)| !lines.is_empty());
+    by_file
+}
+
+fn diff_added_lines(
+    old_text: Option<&str>,
+    new_text: &str,
+    start_line: usize,
+) -> Vec<(usize, String)> {
+    let mut old_counts: HashMap<&str, usize> = HashMap::new();
+    if let Some(old) = old_text {
+        for line in old.lines() {
+            *old_counts.entry(line.trim_end_matches('\r')).or_insert(0) += 1;
+        }
+    }
+    let mut added = Vec::new();
+    for (idx, raw) in new_text.lines().enumerate() {
+        let clean = raw.trim_end_matches('\r');
+        if let Some(count) = old_counts.get_mut(clean)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        added.push((start_line + idx, clean.to_owned()));
+    }
+    added
+}
+
+fn resolve_path_with_cwd(raw: &str, cwd: Option<&Path>) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        p
+    } else if let Some(dir) = cwd {
+        dir.join(p)
+    } else {
+        p
+    }
+}
+
+fn rel_path_within_root(repo_root: &Path, target: &Path) -> Option<String> {
+    if let Ok(rel) = target.strip_prefix(repo_root) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    let canon_root = std::fs::canonicalize(repo_root).ok()?;
+    let canon_target = std::fs::canonicalize(target).ok().or_else(|| {
+        let parent = target.parent()?;
+        let name = target.file_name()?;
+        Some(std::fs::canonicalize(parent).ok()?.join(name))
+    })?;
+    let rel = canon_target.strip_prefix(&canon_root).ok()?;
+    let s = rel.to_string_lossy().replace('\\', "/");
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn extract_edit_added_lines(
+    tool: &str,
+    input: &Value,
+    cwd: Option<&Path>,
+    target_paths: &[PathBuf],
+) -> Vec<(PathBuf, Vec<(usize, String)>)> {
+    if tool.eq_ignore_ascii_case("apply_patch") || tool.eq_ignore_ascii_case("patch") {
+        let patch_opt = str_field(input, &["patch", "input", "content", "diff"])
+            .or_else(|| input.as_str());
+        if let Some(patch_text) = patch_opt {
+            return extract_apply_patch_added_lines(patch_text)
+                .into_iter()
+                .map(|(p, lines)| (resolve_path_with_cwd(&p, cwd), lines))
+                .collect();
+        }
+        return Vec::new();
+    }
+
+    let Some(target) = target_paths.first() else {
+        return Vec::new();
+    };
+    let start_line = input
+        .get("start_line")
+        .or_else(|| input.get("StartLine"))
+        .or_else(|| input.get("startLine"))
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).max(1))
+        .unwrap_or(1);
+
+    let mut lines = Vec::new();
+    if let Some(new_str) = str_field(input, &["new_string", "Replacement", "ReplacementContent"]) {
+        let old_str = str_field(input, &["old_string", "Target", "TargetContent"]);
+        lines.extend(diff_added_lines(old_str, new_str, start_line));
+    } else if let Some(content) = str_field(input, &["content", "Content"]) {
+        lines.extend(diff_added_lines(None, content, start_line));
+    }
+
+    for arr_key in ["edits", "Edits", "ReplacementChunks"] {
+        if let Some(arr) = input.get(arr_key).and_then(Value::as_array) {
+            let mut next_line = start_line;
+            for item in arr {
+                let item_start = item
+                    .get("StartLine")
+                    .or_else(|| item.get("start_line"))
+                    .and_then(Value::as_u64)
+                    .map(|n| (n as usize).max(1))
+                    .unwrap_or(next_line);
+                if let Some(new_str) =
+                    str_field(item, &["new_string", "Replacement", "ReplacementContent"])
+                {
+                    let old_str = str_field(item, &["old_string", "Target", "TargetContent"]);
+                    let item_lines = diff_added_lines(old_str, new_str, item_start);
+                    next_line = item_start + new_str.lines().count().max(1);
+                    lines.extend(item_lines);
+                }
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        Vec::new()
+    } else {
+        vec![(target.clone(), lines)]
+    }
+}
+
+fn check_post_edit_arch_guard(
+    tool: &str,
+    input: &Value,
+    cwd: Option<&Path>,
+    target_paths: &[PathBuf],
+) -> Option<String> {
+    // Fast-path zero-overhead bailout: only inspect edits targeting supported code files
+    // inside a repository that actually has `.iron/architecture.json`.
+    let has_arch_target = target_paths.iter().any(|p| {
+        graph::architecture::is_supported_arch_path(p)
+            && graph::architecture::find_arch_repo_root(p).is_some()
+    });
+    if !has_arch_target {
+        return None;
+    }
+
+    let edits = extract_edit_added_lines(tool, input, cwd, target_paths);
+    let mut violations = Vec::new();
+    for (path, added_lines) in edits {
+        if added_lines.is_empty() || !graph::architecture::is_supported_arch_path(&path) {
+            continue;
+        }
+        let Some(repo_root) = graph::architecture::find_arch_repo_root(&path) else {
+            continue;
+        };
+        let Some(rel_file) = rel_path_within_root(&repo_root, &path) else {
+            continue;
+        };
+        // Fail-open: never break the agent hook on malformed config or symlink refusal.
+        if let Ok(found) = graph::architecture::check_added_lines(&repo_root, &rel_file, &added_lines)
+        {
+            violations.extend(found);
+        }
+    }
+
+    if violations.is_empty() {
+        return None;
+    }
+
+    let header = format!(
+        "[Iron Arch Guard] {} architecture violation(s):",
+        violations.len()
+    );
+    Some(graph::architecture::format_compact_violations(
+        &header,
+        &violations,
+        MAX_ARCH_GUARD_BYTES,
+    ))
 }
 
 fn str_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -583,10 +813,16 @@ pub fn handle_hook_payload(
                     entry.reset_search_streak(ts);
                     Ok(())
                 });
+
+                // Diff-scoped Hexagonal/DDD Architecture Layer Guardian (fail-open,
+                // zero overhead when `.iron/architecture.json` is absent).
+                let arch_alert = check_post_edit_arch_guard(&tool, input, cwd.as_deref(), &paths);
+
                 let touch_paths: Vec<PathBuf> = paths
                     .into_iter()
                     .filter(|p| is_graph_touch_extension(p))
                     .collect();
+                let mut touch_alert = None;
                 if !touch_paths.is_empty()
                     && graph::config_path(db).is_some_and(|p| p.is_file())
                     && let Ok(report) = graph::touch(db, &touch_paths)
@@ -594,19 +830,43 @@ pub fn handle_hook_payload(
                     let trimmed = report.impact_text.trim();
                     if !trimmed.is_empty() {
                         let compact = output::prefix(trimmed, 300).to_owned();
-                        if agent == AgentDialect::Antigravity {
-                            let _ = with_locked_sessions(db, |sessions| {
-                                sessions
-                                    .sessions
-                                    .entry(session_id.clone())
-                                    .or_default()
-                                    .push_pending_notice(compact, ts);
-                                Ok(())
-                            });
-                            return Ok(None);
+                        if arch_alert.is_none() || !compact.starts_with("[Iron Arch Guard]") {
+                            touch_alert = Some(compact);
                         }
-                        return Ok(format_dialect_output(agent, event, &compact));
                     }
+                }
+
+                let combined = match (arch_alert, touch_alert) {
+                    (Some(a), Some(t)) => {
+                        let t_clean = t
+                            .split("\n[Iron Arch Guard]")
+                            .next()
+                            .unwrap_or(&t)
+                            .trim();
+                        if t_clean.is_empty() {
+                            Some(a)
+                        } else {
+                            Some(format!("{a}\n{t_clean}"))
+                        }
+                    }
+                    (Some(a), None) => Some(a),
+                    (None, Some(t)) => Some(t),
+                    (None, None) => None,
+                };
+
+                if let Some(notice) = combined {
+                    if agent == AgentDialect::Antigravity {
+                        let _ = with_locked_sessions(db, |sessions| {
+                            sessions
+                                .sessions
+                                .entry(session_id.clone())
+                                .or_default()
+                                .push_pending_notice(notice, ts);
+                            Ok(())
+                        });
+                        return Ok(None);
+                    }
+                    return Ok(format_dialect_output(agent, event, &notice));
                 }
             }
             Ok(None)
@@ -939,5 +1199,154 @@ mod tests {
             .unwrap()
             .expect("expected Gemini injection");
         assert_eq!(gem_res["hookEventName"], "BeforeAgent");
+    }
+
+    #[test]
+    fn post_tool_use_edit_catches_domain_to_infra_and_stays_silent_on_valid_or_legacy() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("nonexistent_memory.db");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".iron")).unwrap();
+        std::fs::create_dir_all(repo.join("src/domain")).unwrap();
+        std::fs::write(
+            repo.join(".iron/architecture.json"),
+            r#"{"preset":"hexagonal"}"#,
+        )
+        .unwrap();
+        let domain_file = repo.join("src/domain/order.rs");
+        std::fs::write(&domain_file, "pub struct Order;\n").unwrap();
+
+        // 1. New domain -> infrastructure import in `new_string` emits `[Iron Arch Guard]`.
+        let bad_edit = json!({
+            "session_id": "s-arch-1",
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": domain_file.display().to_string(),
+                "old_string": "pub struct Order;",
+                "new_string": "use crate::infrastructure::db::Pool;\npub struct Order;"
+            }
+        });
+        let alert = handle_hook_payload(&db, AgentDialect::Claude, HookEvent::PostToolUse, &bad_edit)
+            .unwrap()
+            .expect("expected [Iron Arch Guard] alert on domain -> infrastructure import");
+        let ctx = alert["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.contains("[Iron Arch Guard]"), "ctx={ctx}");
+        assert!(ctx.contains("domain->infrastructure"), "ctx={ctx}");
+        assert!(ctx.contains("src/domain/order.rs"), "ctx={ctx}");
+
+        // 2. Valid domain -> domain import stays completely silent.
+        let valid_edit = json!({
+            "session_id": "s-arch-1",
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": domain_file.display().to_string(),
+                "old_string": "pub struct Order;",
+                "new_string": "use crate::domain::money::Money;\npub struct Order;"
+            }
+        });
+        let silent = handle_hook_payload(
+            &db,
+            AgentDialect::Claude,
+            HookEvent::PostToolUse,
+            &valid_edit,
+        )
+        .unwrap();
+        assert!(silent.is_none(), "valid domain -> domain edit must stay silent: {silent:?}");
+
+        // 3. Untouched legacy violation already in `old_string` is ignored (diff-scoped).
+        let legacy_context_edit = json!({
+            "session_id": "s-arch-1",
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": domain_file.display().to_string(),
+                "old_string": "use crate::infrastructure::legacy::OldPool;\npub struct Order;",
+                "new_string": "use crate::infrastructure::legacy::OldPool;\npub struct Order { pub id: u64 }"
+            }
+        });
+        let legacy_silent = handle_hook_payload(
+            &db,
+            AgentDialect::Claude,
+            HookEvent::PostToolUse,
+            &legacy_context_edit,
+        )
+        .unwrap();
+        assert!(
+            legacy_silent.is_none(),
+            "untouched legacy violation in old_string must NOT nag: {legacy_silent:?}"
+        );
+
+        // 4. Codex `apply_patch` catches newly added `+` line violation.
+        let patch_ev = json!({
+            "session_id": "s-arch-codex",
+            "cwd": repo.display().to_string(),
+            "tool_name": "apply_patch",
+            "tool_input": {
+                "patch": "*** Begin Patch\n*** Update File: src/domain/order.rs\n@@ -1,1 +1,2 @@\n+use crate::adapters::http::Client;\n pub struct Order;\n*** End Patch\n"
+            }
+        });
+        let codex_alert =
+            handle_hook_payload(&db, AgentDialect::Codex, HookEvent::PostToolUse, &patch_ev)
+                .unwrap()
+                .expect("expected Codex apply_patch arch alert");
+        let codex_ctx = codex_alert["additionalContext"].as_str().unwrap();
+        assert!(codex_ctx.contains("[Iron Arch Guard]"), "codex_ctx={codex_ctx}");
+        assert!(codex_ctx.contains("domain->adapters"), "codex_ctx={codex_ctx}");
+
+        // 5. Antigravity queues notice on PostToolUse and delivers via PreInvocation injectSteps.
+        let agy_edit = json!({
+            "conversationId": "conv-arch-agy",
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": domain_file.display().to_string(),
+                    "Target": "pub struct Order;",
+                    "Replacement": "use crate::infrastructure::pg::PgPool;\npub struct Order;"
+                }
+            }
+        });
+        assert!(
+            handle_hook_payload(&db, AgentDialect::Antigravity, HookEvent::PostToolUse, &agy_edit)
+                .unwrap()
+                .is_none(),
+            "Antigravity PostToolUse must queue notice silently"
+        );
+        let agy_pre = json!({
+            "conversationId": "conv-arch-agy",
+            "invocationNum": 1,
+            "lastUserInput": "continue"
+        });
+        let delivered = handle_hook_payload(
+            &db,
+            AgentDialect::Antigravity,
+            HookEvent::UserPromptSubmit,
+            &agy_pre,
+        )
+        .unwrap()
+        .expect("expected Antigravity PreInvocation to deliver queued arch notice");
+        let sys_msg = delivered["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(sys_msg.contains("[Iron Arch Guard]"), "sys_msg={sys_msg}");
+
+        // 6. Repo without `.iron/architecture.json` stays completely silent.
+        let bare_repo = tmp.path().join("bare_repo");
+        std::fs::create_dir_all(bare_repo.join("src/domain")).unwrap();
+        let bare_file = bare_repo.join("src/domain/order.rs");
+        std::fs::write(&bare_file, "").unwrap();
+        let bare_edit = json!({
+            "session_id": "s-arch-bare",
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": bare_file.display().to_string(),
+                "new_string": "use crate::infrastructure::db::Pool;"
+            }
+        });
+        assert!(
+            handle_hook_payload(&db, AgentDialect::Claude, HookEvent::PostToolUse, &bare_edit)
+                .unwrap()
+                .is_none()
+        );
     }
 }
