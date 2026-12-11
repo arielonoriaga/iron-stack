@@ -77,6 +77,7 @@ pub struct InstallOptions {
     pub binary: PathBuf,
     pub agents: Vec<TargetAgent>,
     pub with_hooks: bool,
+    pub hooks_only: bool,
     pub dry_run: bool,
 }
 
@@ -848,32 +849,36 @@ fn resolve_agents(home: &Path, explicit: &[TargetAgent]) -> Vec<TargetAgent> {
 pub fn run_install(opts: &InstallOptions) -> Result<Value> {
     let bin = validate_binary_path(&opts.binary)?;
     let agents = resolve_agents(&opts.home, &opts.agents);
+    let install_mcp = !opts.hooks_only;
+    let install_hooks = opts.with_hooks || opts.hooks_only;
     let mut actions = Vec::new();
 
     for agent in &agents {
         match agent {
             TargetAgent::Claude => {
-                let mcp_path = opts.home.join(".claude.json");
-                actions.push(mutate_json_file(
-                    *agent,
-                    &mcp_path,
-                    opts.dry_run,
-                    "mcpServers.iron-memory",
-                    |val| {
-                        let root = val.as_object_mut().unwrap();
-                        let servers = root
-                            .entry("mcpServers".to_owned())
-                            .or_insert_with(|| json!({}));
-                        if !servers.is_object() {
-                            *servers = json!({});
-                        }
-                        servers.as_object_mut().unwrap().insert(
-                            IRON_MCP_KEY.to_owned(),
-                            json!({"type": "stdio", "command": bin, "args": ["mcp"]}),
-                        );
-                    },
-                )?);
-                if opts.with_hooks {
+                if install_mcp {
+                    let mcp_path = opts.home.join(".claude.json");
+                    actions.push(mutate_json_file(
+                        *agent,
+                        &mcp_path,
+                        opts.dry_run,
+                        "mcpServers.iron-memory",
+                        |val| {
+                            let root = val.as_object_mut().unwrap();
+                            let servers = root
+                                .entry("mcpServers".to_owned())
+                                .or_insert_with(|| json!({}));
+                            if !servers.is_object() {
+                                *servers = json!({});
+                            }
+                            servers.as_object_mut().unwrap().insert(
+                                IRON_MCP_KEY.to_owned(),
+                                json!({"type": "stdio", "command": bin, "args": ["mcp"]}),
+                            );
+                        },
+                    )?);
+                }
+                if install_hooks {
                     let settings = opts.home.join(".claude/settings.json");
                     actions.push(mutate_json_file(
                         *agent,
@@ -919,23 +924,25 @@ pub fn run_install(opts: &InstallOptions) -> Result<Value> {
             }
 
             TargetAgent::Codex => {
-                let toml_path = opts.home.join(".codex/config.toml");
-                let orig = read_existing_text(&toml_path)?;
-                let base = orig.as_deref().unwrap_or("");
-                let updated = upsert_codex_toml(base, &bin);
-                let status = write_config_preserving_backup(
-                    &toml_path,
-                    orig.as_deref(),
-                    &updated,
-                    opts.dry_run,
-                )?;
-                actions.push(FileAction {
-                    agent: agent.as_str(),
-                    path: toml_path.display().to_string(),
-                    status,
-                    detail: "[mcp_servers.iron-memory]".to_owned(),
-                });
-                if opts.with_hooks {
+                if install_mcp {
+                    let toml_path = opts.home.join(".codex/config.toml");
+                    let orig = read_existing_text(&toml_path)?;
+                    let base = orig.as_deref().unwrap_or("");
+                    let updated = upsert_codex_toml(base, &bin);
+                    let status = write_config_preserving_backup(
+                        &toml_path,
+                        orig.as_deref(),
+                        &updated,
+                        opts.dry_run,
+                    )?;
+                    actions.push(FileAction {
+                        agent: agent.as_str(),
+                        path: toml_path.display().to_string(),
+                        status,
+                        detail: "[mcp_servers.iron-memory]".to_owned(),
+                    });
+                }
+                if install_hooks {
                     let hooks_path = opts.home.join(".codex/hooks.json");
                     actions.push(mutate_json_file(
                         *agent,
@@ -975,27 +982,29 @@ pub fn run_install(opts: &InstallOptions) -> Result<Value> {
             }
 
             TargetAgent::Antigravity => {
-                let mcp_path = opts.home.join(".gemini/config/mcp_config.json");
-                actions.push(mutate_json_file(
-                    *agent,
-                    &mcp_path,
-                    opts.dry_run,
-                    "mcpServers.iron-memory",
-                    |val| {
-                        let root = val.as_object_mut().unwrap();
-                        let servers = root
-                            .entry("mcpServers".to_owned())
-                            .or_insert_with(|| json!({}));
-                        if !servers.is_object() {
-                            *servers = json!({});
-                        }
-                        servers.as_object_mut().unwrap().insert(
-                            IRON_MCP_KEY.to_owned(),
-                            json!({"command": bin, "args": ["mcp"]}),
-                        );
-                    },
-                )?);
-                if opts.with_hooks {
+                if install_mcp {
+                    let mcp_path = opts.home.join(".gemini/config/mcp_config.json");
+                    actions.push(mutate_json_file(
+                        *agent,
+                        &mcp_path,
+                        opts.dry_run,
+                        "mcpServers.iron-memory",
+                        |val| {
+                            let root = val.as_object_mut().unwrap();
+                            let servers = root
+                                .entry("mcpServers".to_owned())
+                                .or_insert_with(|| json!({}));
+                            if !servers.is_object() {
+                                *servers = json!({});
+                            }
+                            servers.as_object_mut().unwrap().insert(
+                                IRON_MCP_KEY.to_owned(),
+                                json!({"command": bin, "args": ["mcp"]}),
+                            );
+                        },
+                    )?);
+                }
+                if install_hooks {
                     let hooks_path = opts.home.join(".gemini/config/hooks.json");
                     actions.push(mutate_json_file(
                         *agent,
@@ -1042,29 +1051,32 @@ pub fn run_install(opts: &InstallOptions) -> Result<Value> {
 
             TargetAgent::Gemini => {
                 let settings = opts.home.join(".gemini/settings.json");
-                let with_hooks = opts.with_hooks;
+                let detail = match (install_mcp, install_hooks) {
+                    (true, true) => "mcpServers.iron-memory + hooks (BeforeTool, AfterTool, BeforeAgent)",
+                    (true, false) => "mcpServers.iron-memory",
+                    (false, true) => "hooks (BeforeTool, AfterTool, BeforeAgent)",
+                    (false, false) => "no-op",
+                };
                 actions.push(mutate_json_file(
                     *agent,
                     &settings,
                     opts.dry_run,
-                    if with_hooks {
-                        "mcpServers.iron-memory + hooks (BeforeTool, AfterTool, BeforeAgent)"
-                    } else {
-                        "mcpServers.iron-memory"
-                    },
+                    detail,
                     |val| {
                         let root = val.as_object_mut().unwrap();
-                        let servers = root
-                            .entry("mcpServers".to_owned())
-                            .or_insert_with(|| json!({}));
-                        if !servers.is_object() {
-                            *servers = json!({});
+                        if install_mcp {
+                            let servers = root
+                                .entry("mcpServers".to_owned())
+                                .or_insert_with(|| json!({}));
+                            if !servers.is_object() {
+                                *servers = json!({});
+                            }
+                            servers.as_object_mut().unwrap().insert(
+                                IRON_MCP_KEY.to_owned(),
+                                json!({"command": bin, "args": ["mcp"]}),
+                            );
                         }
-                        servers.as_object_mut().unwrap().insert(
-                            IRON_MCP_KEY.to_owned(),
-                            json!({"command": bin, "args": ["mcp"]}),
-                        );
-                        if with_hooks {
+                        if install_hooks {
                             let hooks = root
                                 .entry("hooks".to_owned())
                                 .or_insert_with(|| json!({}));
@@ -1097,52 +1109,73 @@ pub fn run_install(opts: &InstallOptions) -> Result<Value> {
 
             TargetAgent::Cursor => {
                 let mcp_path = opts.home.join(".cursor/mcp.json");
-                actions.push(mutate_json_file(
-                    *agent,
-                    &mcp_path,
-                    opts.dry_run,
-                    "mcpServers.iron-memory",
-                    |val| {
-                        let root = val.as_object_mut().unwrap();
-                        let servers = root
-                            .entry("mcpServers".to_owned())
-                            .or_insert_with(|| json!({}));
-                        if !servers.is_object() {
-                            *servers = json!({});
-                        }
-                        servers.as_object_mut().unwrap().insert(
-                            IRON_MCP_KEY.to_owned(),
-                            json!({"command": bin, "args": ["mcp"]}),
-                        );
-                    },
-                )?);
+                if opts.hooks_only {
+                    actions.push(FileAction {
+                        agent: agent.as_str(),
+                        path: mcp_path.display().to_string(),
+                        status: "skipped_hooks_only",
+                        detail: "cursor does not support lifecycle hooks; MCP config untouched"
+                            .to_owned(),
+                    });
+                } else {
+                    actions.push(mutate_json_file(
+                        *agent,
+                        &mcp_path,
+                        opts.dry_run,
+                        "mcpServers.iron-memory",
+                        |val| {
+                            let root = val.as_object_mut().unwrap();
+                            let servers = root
+                                .entry("mcpServers".to_owned())
+                                .or_insert_with(|| json!({}));
+                            if !servers.is_object() {
+                                *servers = json!({});
+                            }
+                            servers.as_object_mut().unwrap().insert(
+                                IRON_MCP_KEY.to_owned(),
+                                json!({"command": bin, "args": ["mcp"]}),
+                            );
+                        },
+                    )?);
+                }
             }
 
             TargetAgent::OpenCode => {
                 let cfg_path = opts.home.join(".config/opencode/opencode.json");
-                actions.push(mutate_json_file(
-                    *agent,
-                    &cfg_path,
-                    opts.dry_run,
-                    "mcp.iron-memory",
-                    |val| {
-                        let root = val.as_object_mut().unwrap();
-                        let mcp = root.entry("mcp".to_owned()).or_insert_with(|| json!({}));
-                        if !mcp.is_object() {
-                            *mcp = json!({});
-                        }
-                        mcp.as_object_mut().unwrap().insert(
-                            IRON_MCP_KEY.to_owned(),
-                            json!({"type": "local", "command": [bin, "mcp"], "enabled": true}),
-                        );
-                    },
-                )?);
+                if opts.hooks_only {
+                    actions.push(FileAction {
+                        agent: agent.as_str(),
+                        path: cfg_path.display().to_string(),
+                        status: "skipped_hooks_only",
+                        detail: "opencode does not support lifecycle hooks; MCP config untouched"
+                            .to_owned(),
+                    });
+                } else {
+                    actions.push(mutate_json_file(
+                        *agent,
+                        &cfg_path,
+                        opts.dry_run,
+                        "mcp.iron-memory",
+                        |val| {
+                            let root = val.as_object_mut().unwrap();
+                            let mcp = root.entry("mcp".to_owned()).or_insert_with(|| json!({}));
+                            if !mcp.is_object() {
+                                *mcp = json!({});
+                            }
+                            mcp.as_object_mut().unwrap().insert(
+                                IRON_MCP_KEY.to_owned(),
+                                json!({"type": "local", "command": [bin, "mcp"], "enabled": true}),
+                            );
+                        },
+                    )?);
+                }
             }
         }
     }
 
     Ok(json!({
         "dry_run": opts.dry_run,
+        "hooks_only": opts.hooks_only,
         "binary": bin,
         "agents": agents.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
         "actions": actions.iter().map(FileAction::to_json).collect::<Vec<_>>(),
@@ -1151,17 +1184,20 @@ pub fn run_install(opts: &InstallOptions) -> Result<Value> {
 
 pub fn run_uninstall(opts: &InstallOptions) -> Result<Value> {
     let agents = resolve_agents(&opts.home, &opts.agents);
+    let remove_mcp = !opts.hooks_only;
     let mut actions = Vec::new();
 
     for agent in &agents {
         match agent {
             TargetAgent::Claude => {
-                if let Some(a) = uninstall_json_file(
-                    *agent,
-                    &opts.home.join(".claude.json"),
-                    opts.dry_run,
-                    |val| remove_mcp_key_and_prune_empty(val, "mcpServers"),
-                )? {
+                if remove_mcp
+                    && let Some(a) = uninstall_json_file(
+                        *agent,
+                        &opts.home.join(".claude.json"),
+                        opts.dry_run,
+                        |val| remove_mcp_key_and_prune_empty(val, "mcpServers"),
+                    )?
+                {
                     actions.push(a);
                 }
                 if let Some(a) = uninstall_json_file(
@@ -1175,59 +1211,69 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<Value> {
             }
 
             TargetAgent::Codex => {
-                let toml_path = opts.home.join(".codex/config.toml");
-                let bak = backup_path_for(&toml_path);
-                ensure_not_symlink(&toml_path)?;
-                ensure_not_symlink(&bak)?;
-                if let Some(cur) = read_existing_text(&toml_path)? {
-                    let cleaned = remove_codex_toml_section(&cur);
-                    // Only restore `.iron.bak` if the backup itself did NOT already contain
-                    // an older `[mcp_servers.iron-memory]` section (otherwise uninstall would re-add it!).
-                    let bak_matches = bak.is_file()
-                        && fs::read_to_string(&bak).ok().is_some_and(|b| {
-                            !contains_codex_iron_section(&b)
-                                && remove_codex_toml_section(&b) == cleaned
-                        });
-                    if bak_matches {
-                        let bak_bytes = fs::read(&bak)?;
-                        if !opts.dry_run {
-                            write_private_atomic(&toml_path, &bak_bytes, "codex config restore")?;
-                            let _ = fs::remove_file(&bak);
-                        }
-                        actions.push(FileAction {
-                            agent: agent.as_str(),
-                            path: toml_path.display().to_string(),
-                            status: if opts.dry_run {
-                                "would_restore_backup"
-                            } else {
-                                "restored_backup"
-                            },
-                            detail: format!("restored byte-exact backup from {}", bak.display()),
-                        });
-                    } else if cleaned != normalize_toml_trailing(&cur) {
-                        if !opts.dry_run {
-                            write_private_atomic(&toml_path, cleaned.as_bytes(), "codex config")?;
-                            if bak.is_file() {
+                if remove_mcp {
+                    let toml_path = opts.home.join(".codex/config.toml");
+                    let bak = backup_path_for(&toml_path);
+                    ensure_not_symlink(&toml_path)?;
+                    ensure_not_symlink(&bak)?;
+                    if let Some(cur) = read_existing_text(&toml_path)? {
+                        let cleaned = remove_codex_toml_section(&cur);
+                        // Only restore `.iron.bak` if the backup itself did NOT already contain
+                        // an older `[mcp_servers.iron-memory]` section (otherwise uninstall would re-add it!).
+                        let bak_matches = bak.is_file()
+                            && fs::read_to_string(&bak).ok().is_some_and(|b| {
+                                !contains_codex_iron_section(&b)
+                                    && remove_codex_toml_section(&b) == cleaned
+                            });
+                        if bak_matches {
+                            let bak_bytes = fs::read(&bak)?;
+                            if !opts.dry_run {
+                                write_private_atomic(
+                                    &toml_path,
+                                    &bak_bytes,
+                                    "codex config restore",
+                                )?;
                                 let _ = fs::remove_file(&bak);
                             }
+                            actions.push(FileAction {
+                                agent: agent.as_str(),
+                                path: toml_path.display().to_string(),
+                                status: if opts.dry_run {
+                                    "would_restore_backup"
+                                } else {
+                                    "restored_backup"
+                                },
+                                detail: format!("restored byte-exact backup from {}", bak.display()),
+                            });
+                        } else if cleaned != normalize_toml_trailing(&cur) {
+                            if !opts.dry_run {
+                                write_private_atomic(
+                                    &toml_path,
+                                    cleaned.as_bytes(),
+                                    "codex config",
+                                )?;
+                                if bak.is_file() {
+                                    let _ = fs::remove_file(&bak);
+                                }
+                            }
+                            actions.push(FileAction {
+                                agent: agent.as_str(),
+                                path: toml_path.display().to_string(),
+                                status: if opts.dry_run {
+                                    "would_remove"
+                                } else {
+                                    "surgically_removed"
+                                },
+                                detail: "removed [mcp_servers.iron-memory]".to_owned(),
+                            });
+                        } else {
+                            actions.push(FileAction {
+                                agent: agent.as_str(),
+                                path: toml_path.display().to_string(),
+                                status: "unchanged",
+                                detail: "no [mcp_servers.iron-memory] section present".to_owned(),
+                            });
                         }
-                        actions.push(FileAction {
-                            agent: agent.as_str(),
-                            path: toml_path.display().to_string(),
-                            status: if opts.dry_run {
-                                "would_remove"
-                            } else {
-                                "surgically_removed"
-                            },
-                            detail: "removed [mcp_servers.iron-memory]".to_owned(),
-                        });
-                    } else {
-                        actions.push(FileAction {
-                            agent: agent.as_str(),
-                            path: toml_path.display().to_string(),
-                            status: "unchanged",
-                            detail: "no [mcp_servers.iron-memory] section present".to_owned(),
-                        });
                     }
                 }
                 if let Some(a) = uninstall_json_file(
@@ -1241,12 +1287,14 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<Value> {
             }
 
             TargetAgent::Antigravity => {
-                if let Some(a) = uninstall_json_file(
-                    *agent,
-                    &opts.home.join(".gemini/config/mcp_config.json"),
-                    opts.dry_run,
-                    |val| remove_mcp_key_and_prune_empty(val, "mcpServers"),
-                )? {
+                if remove_mcp
+                    && let Some(a) = uninstall_json_file(
+                        *agent,
+                        &opts.home.join(".gemini/config/mcp_config.json"),
+                        opts.dry_run,
+                        |val| remove_mcp_key_and_prune_empty(val, "mcpServers"),
+                    )?
+                {
                     actions.push(a);
                 }
                 if let Some(a) = uninstall_json_file(
@@ -1269,7 +1317,11 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<Value> {
                     &opts.home.join(".gemini/settings.json"),
                     opts.dry_run,
                     |val| {
-                        let m = remove_mcp_key_and_prune_empty(val, "mcpServers");
+                        let m = if remove_mcp {
+                            remove_mcp_key_and_prune_empty(val, "mcpServers")
+                        } else {
+                            false
+                        };
                         let h = remove_claude_iron_hooks(val);
                         m || h
                     },
@@ -1279,23 +1331,39 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<Value> {
             }
 
             TargetAgent::Cursor => {
-                if let Some(a) = uninstall_json_file(
-                    *agent,
-                    &opts.home.join(".cursor/mcp.json"),
-                    opts.dry_run,
-                    |val| remove_mcp_key_and_prune_empty(val, "mcpServers"),
-                )? {
+                let mcp_path = opts.home.join(".cursor/mcp.json");
+                if opts.hooks_only {
+                    actions.push(FileAction {
+                        agent: agent.as_str(),
+                        path: mcp_path.display().to_string(),
+                        status: "skipped_hooks_only",
+                        detail: "cursor does not support lifecycle hooks; MCP config untouched"
+                            .to_owned(),
+                    });
+                } else if let Some(a) =
+                    uninstall_json_file(*agent, &mcp_path, opts.dry_run, |val| {
+                        remove_mcp_key_and_prune_empty(val, "mcpServers")
+                    })?
+                {
                     actions.push(a);
                 }
             }
 
             TargetAgent::OpenCode => {
-                if let Some(a) = uninstall_json_file(
-                    *agent,
-                    &opts.home.join(".config/opencode/opencode.json"),
-                    opts.dry_run,
-                    |val| remove_mcp_key_and_prune_empty(val, "mcp"),
-                )? {
+                let cfg_path = opts.home.join(".config/opencode/opencode.json");
+                if opts.hooks_only {
+                    actions.push(FileAction {
+                        agent: agent.as_str(),
+                        path: cfg_path.display().to_string(),
+                        status: "skipped_hooks_only",
+                        detail: "opencode does not support lifecycle hooks; MCP config untouched"
+                            .to_owned(),
+                    });
+                } else if let Some(a) =
+                    uninstall_json_file(*agent, &cfg_path, opts.dry_run, |val| {
+                        remove_mcp_key_and_prune_empty(val, "mcp")
+                    })?
+                {
                     actions.push(a);
                 }
             }
@@ -1304,6 +1372,7 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<Value> {
 
     Ok(json!({
         "dry_run": opts.dry_run,
+        "hooks_only": opts.hooks_only,
         "agents": agents.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
         "actions": actions.iter().map(FileAction::to_json).collect::<Vec<_>>(),
     }))
@@ -1352,6 +1421,7 @@ mod tests {
             binary: PathBuf::from("/usr/local/bin/iron"),
             agents: Vec::new(), // auto-detect
             with_hooks: true,
+            hooks_only: false,
             dry_run: false,
         };
 
@@ -1440,6 +1510,7 @@ mod tests {
             binary: PathBuf::from("/usr/local/bin/iron-stack"),
             agents: vec![TargetAgent::Gemini, TargetAgent::Codex],
             with_hooks: true,
+            hooks_only: false,
             dry_run: false,
         };
         run_install(&opts).unwrap();
@@ -1457,5 +1528,237 @@ mod tests {
             "uninstall must not re-introduce pre-existing iron-memory section: {codex_uninstalled}"
         );
         assert!(codex_uninstalled.contains("[mcp_servers.other]"));
+    }
+
+    #[test]
+    fn hooks_only_preserves_custom_ssh_mcp_configs_across_install_and_uninstall() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::create_dir_all(home.join(".config/opencode")).unwrap();
+
+        let claude_mcp_orig = "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"iron-memory\": {\"command\": \"/usr/bin/ssh\", \"args\": [\"desktop\", \"/home/exo/.local/bin/iron\", \"mcp\"]}\n  }\n}\n";
+        fs::write(home.join(".claude.json"), claude_mcp_orig).unwrap();
+
+        let claude_settings_orig = "{\n  \"permissions\": {\"allow\": [\"Read\"]}\n}\n";
+        fs::write(home.join(".claude/settings.json"), claude_settings_orig).unwrap();
+
+        let agy_mcp_orig = "{\n  \"mcpServers\": {\n    \"iron-memory\": {\n      \"command\": \"/usr/bin/ssh\",\n      \"args\": [\"desktop\", \"/home/exo/.local/bin/iron\", \"mcp\"]\n    }\n  }\n}\n";
+        fs::write(home.join(".gemini/config/mcp_config.json"), agy_mcp_orig).unwrap();
+
+        let gemini_settings_orig = "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"iron-memory\": {\n      \"command\": \"/usr/bin/ssh\",\n      \"args\": [\"desktop\", \"/home/exo/.local/bin/iron\", \"mcp\"]\n    }\n  }\n}\n";
+        fs::write(home.join(".gemini/settings.json"), gemini_settings_orig).unwrap();
+
+        let codex_toml_orig = "# Custom SSH hub MCP\n[mcp_servers.iron-memory]\ncommand = \"/usr/bin/ssh\"\nargs = [\"desktop\", \"/home/exo/.local/bin/iron\", \"mcp\"]\n";
+        fs::write(home.join(".codex/config.toml"), codex_toml_orig).unwrap();
+
+        let cursor_mcp_orig = "{\n  \"mcpServers\": {\"iron-memory\": {\"command\": \"/usr/bin/ssh\", \"args\": [\"desktop\", \"/home/exo/.local/bin/iron\", \"mcp\"]}}\n}\n";
+        fs::write(home.join(".cursor/mcp.json"), cursor_mcp_orig).unwrap();
+
+        let opencode_orig = "{\n  \"mcp\": {\"iron-memory\": {\"type\": \"local\", \"command\": [\"/usr/bin/ssh\", \"desktop\", \"/home/exo/.local/bin/iron\", \"mcp\"], \"enabled\": true}}\n}\n";
+        fs::write(home.join(".config/opencode/opencode.json"), opencode_orig).unwrap();
+
+        let opts = InstallOptions {
+            home: home.to_path_buf(),
+            binary: PathBuf::from("/usr/local/bin/iron"),
+            agents: Vec::new(), // auto-detect all 6
+            with_hooks: true,
+            hooks_only: true,
+            dry_run: false,
+        };
+
+        // 1) Install with hooks_only: true
+        let inst = run_install(&opts).unwrap();
+        assert_eq!(inst["hooks_only"], json!(true));
+        let inst_actions = inst["actions"].as_array().unwrap();
+
+        // Cursor & OpenCode have no hook support -> skipped_hooks_only, untouched
+        assert!(
+            inst_actions
+                .iter()
+                .any(|a| a["agent"] == "cursor" && a["status"] == "skipped_hooks_only"),
+            "inst_actions={inst_actions:?}"
+        );
+        assert!(
+            inst_actions
+                .iter()
+                .any(|a| a["agent"] == "opencode" && a["status"] == "skipped_hooks_only"),
+            "inst_actions={inst_actions:?}"
+        );
+
+        // Standalone MCP configs MUST be 100% byte-identical and have NO backup created
+        assert_eq!(fs::read_to_string(home.join(".claude.json")).unwrap(), claude_mcp_orig);
+        assert!(!home.join(".claude.json.iron.bak").exists());
+        assert_eq!(
+            fs::read_to_string(home.join(".gemini/config/mcp_config.json")).unwrap(),
+            agy_mcp_orig
+        );
+        assert!(!home.join(".gemini/config/mcp_config.json.iron.bak").exists());
+        assert_eq!(fs::read_to_string(home.join(".codex/config.toml")).unwrap(), codex_toml_orig);
+        assert!(!home.join(".codex/config.toml.iron.bak").exists());
+        assert_eq!(fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(), cursor_mcp_orig);
+        assert!(!home.join(".cursor/mcp.json.iron.bak").exists());
+        assert_eq!(
+            fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
+            opencode_orig
+        );
+        assert!(!home.join(".config/opencode/opencode.json.iron.bak").exists());
+
+        // Hooks MUST be installed for Claude, Codex, Antigravity, Gemini
+        let claude_hooks: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(claude_hooks["hooks"]["PreToolUse"].is_array());
+        assert!(claude_hooks["hooks"]["UserPromptSubmit"].is_array());
+        assert_eq!(claude_hooks["permissions"]["allow"][0], json!("Read"));
+
+        let codex_hooks: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".codex/hooks.json")).unwrap())
+                .unwrap();
+        assert!(codex_hooks["hooks"]["PreToolUse"].is_array());
+        assert!(codex_hooks["hooks"]["PostToolUse"].is_array());
+        assert!(codex_hooks["hooks"]["UserPromptSubmit"].is_array());
+
+        let agy_hooks: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(agy_hooks["iron-stack"]["PreInvocation"].is_array());
+
+        // Gemini shared settings.json: hooks added while custom SSH mcpServers.iron-memory stays exact
+        let gem_after_install: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".gemini/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            gem_after_install["mcpServers"]["iron-memory"],
+            json!({"command": "/usr/bin/ssh", "args": ["desktop", "/home/exo/.local/bin/iron", "mcp"]})
+        );
+        assert!(gem_after_install["hooks"]["BeforeTool"].is_array());
+        assert!(gem_after_install["hooks"]["AfterTool"].is_array());
+        assert!(gem_after_install["hooks"]["BeforeAgent"].is_array());
+
+        // 2) Second hooks_only install is idempotent
+        let inst2 = run_install(&opts).unwrap();
+        for a in inst2["actions"].as_array().unwrap() {
+            let st = a["status"].as_str().unwrap();
+            assert!(
+                st == "unchanged" || st == "skipped_hooks_only",
+                "expected idempotent hooks-only install, got {a}"
+            );
+        }
+
+        // 3) Uninstall with hooks_only: true
+        let un = run_uninstall(&opts).unwrap();
+        assert_eq!(un["hooks_only"], json!(true));
+        let un_actions = un["actions"].as_array().unwrap();
+        assert!(
+            un_actions
+                .iter()
+                .any(|a| a["agent"] == "gemini" && a["status"] == "restored_backup"),
+            "un_actions={un_actions:?}"
+        );
+        assert!(
+            un_actions
+                .iter()
+                .any(|a| a["agent"] == "claude" && a["status"] == "restored_backup"),
+            "un_actions={un_actions:?}"
+        );
+        assert!(
+            un_actions
+                .iter()
+                .any(|a| a["agent"] == "cursor" && a["status"] == "skipped_hooks_only"),
+            "un_actions={un_actions:?}"
+        );
+        assert!(
+            un_actions
+                .iter()
+                .any(|a| a["agent"] == "opencode" && a["status"] == "skipped_hooks_only"),
+            "un_actions={un_actions:?}"
+        );
+
+        // ALL MCP configs (including Gemini's shared settings.json!) are 100% byte-identical!
+        assert_eq!(fs::read_to_string(home.join(".claude.json")).unwrap(), claude_mcp_orig);
+        assert_eq!(
+            fs::read_to_string(home.join(".gemini/config/mcp_config.json")).unwrap(),
+            agy_mcp_orig
+        );
+        assert_eq!(
+            fs::read_to_string(home.join(".gemini/settings.json")).unwrap(),
+            gemini_settings_orig
+        );
+        assert_eq!(fs::read_to_string(home.join(".codex/config.toml")).unwrap(), codex_toml_orig);
+        assert_eq!(fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(), cursor_mcp_orig);
+        assert_eq!(
+            fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
+            opencode_orig
+        );
+        assert_eq!(
+            fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            claude_settings_orig
+        );
+        assert!(!home.join(".gemini/settings.json.iron.bak").exists());
+
+        // Codex & Antigravity newly-created hook files have iron hooks stripped cleanly
+        let codex_hooks_after: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".codex/hooks.json")).unwrap())
+                .unwrap();
+        assert!(codex_hooks_after.get("hooks").is_none());
+        let agy_hooks_after: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(agy_hooks_after.get(IRON_ANTIGRAVITY_HOOK_KEY).is_none());
+    }
+
+    #[test]
+    fn hooks_only_surgical_gemini_uninstall_keeps_custom_ssh_mcp_without_backup() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join(".gemini")).unwrap();
+
+        let gemini_orig = "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"iron-memory\": {\n      \"command\": \"/usr/bin/ssh\",\n      \"args\": [\"desktop\", \"/home/exo/.local/bin/iron\", \"mcp\"]\n    }\n  }\n}\n";
+        fs::write(home.join(".gemini/settings.json"), gemini_orig).unwrap();
+
+        let opts = InstallOptions {
+            home: home.to_path_buf(),
+            binary: PathBuf::from("/usr/local/bin/iron"),
+            agents: vec![TargetAgent::Gemini],
+            with_hooks: true,
+            hooks_only: true,
+            dry_run: false,
+        };
+        run_install(&opts).unwrap();
+
+        // Simulate user editing settings.json post-install (so .iron.bak won't match cleaned)
+        let mut edited: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".gemini/settings.json")).unwrap(),
+        )
+        .unwrap();
+        edited["extraSetting"] = json!(true);
+        fs::write(
+            home.join(".gemini/settings.json"),
+            format_json_pretty(&edited).unwrap(),
+        )
+        .unwrap();
+
+        let un = run_uninstall(&opts).unwrap();
+        let actions = un["actions"].as_array().unwrap();
+        assert_eq!(actions[0]["status"], json!("surgically_removed"));
+
+        let final_val: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".gemini/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(final_val.get("hooks").is_none());
+        assert_eq!(final_val["extraSetting"], json!(true));
+        assert_eq!(
+            final_val["mcpServers"]["iron-memory"],
+            json!({"command": "/usr/bin/ssh", "args": ["desktop", "/home/exo/.local/bin/iron", "mcp"]})
+        );
     }
 }

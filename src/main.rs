@@ -54,8 +54,10 @@ enum Command {
     Install {
         #[arg(long = "agent")]
         agents: Vec<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "hooks_only")]
         no_hooks: bool,
+        #[arg(long, conflicts_with = "no_hooks")]
+        hooks_only: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -67,6 +69,8 @@ enum Command {
     Uninstall {
         #[arg(long = "agent")]
         agents: Vec<String>,
+        #[arg(long)]
+        hooks_only: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -731,11 +735,12 @@ fn run(cli: Cli) -> Result<()> {
         Command::Install {
             agents,
             no_hooks,
+            hooks_only,
             dry_run,
             binary,
             home,
         } => {
-            let opts = build_install_options(agents, !no_hooks, dry_run, binary, home)?;
+            let opts = build_install_options(agents, !no_hooks, hooks_only, dry_run, binary, home)?;
             let result = install::run_install(&opts)?;
             io::stdout()
                 .lock()
@@ -744,10 +749,11 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Uninstall {
             agents,
+            hooks_only,
             dry_run,
             home,
         } => {
-            let opts = build_install_options(agents, false, dry_run, None, home)?;
+            let opts = build_install_options(agents, false, hooks_only, dry_run, None, home)?;
             let result = install::run_uninstall(&opts)?;
             io::stdout()
                 .lock()
@@ -900,6 +906,7 @@ fn run_with_db(db: PathBuf, command: Command) -> Result<()> {
 fn build_install_options(
     agents: Vec<String>,
     with_hooks: bool,
+    hooks_only: bool,
     dry_run: bool,
     binary: Option<PathBuf>,
     home: Option<PathBuf>,
@@ -927,6 +934,7 @@ fn build_install_options(
         binary,
         agents: parsed_agents,
         with_hooks,
+        hooks_only,
         dry_run,
     })
 }
