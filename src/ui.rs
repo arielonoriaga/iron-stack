@@ -1,14 +1,19 @@
 use std::collections::HashMap;
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
+
+#[path = "ui/layout.rs"]
+mod layout;
 
 use crate::model::BrowseOptions;
 use crate::native::{FeedbackRequest, MergeProjectsRequest, RememberRequest};
@@ -20,7 +25,12 @@ const INDEX_HTML: &str = include_str!("ui/index.html");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
+const MAX_SSE_CONNS: usize = 8;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const SSE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const SSE_POLL_SLICE: Duration = Duration::from_millis(150);
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const CSP_HEADER: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
@@ -40,6 +50,8 @@ struct ServerState {
     configured_host: Option<String>,
     relink_in_flight: AtomicBool,
     sleep_in_flight: AtomicBool,
+    active_sse: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
 }
 
 struct HttpRequest {
@@ -156,6 +168,8 @@ fn serve_on_listener_with_host(
         configured_host,
         relink_in_flight: AtomicBool::new(false),
         sleep_in_flight: AtomicBool::new(false),
+        active_sse: Arc::new(AtomicUsize::new(0)),
+        stop: Arc::clone(&stop),
     });
 
     for incoming in listener.incoming() {
@@ -194,8 +208,7 @@ fn serve_on_listener_with_host(
         if thread::Builder::new()
             .name("iron-ui-req".into())
             .spawn(move || {
-                let _guard = guard;
-                handle_connection(stream, &st);
+                handle_connection(stream, &st, guard);
             })
             .is_err()
         {
@@ -206,13 +219,17 @@ fn serve_on_listener_with_host(
     Ok(())
 }
 
-fn handle_connection(mut stream: TcpStream, state: &ServerState) {
+fn handle_connection(mut stream: TcpStream, state: &ServerState, req_guard: ActiveConnGuard) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_nodelay(true);
 
     match read_request(&mut stream) {
         Ok(Some(req)) => {
+            if req.path == "/api/events" {
+                handle_sse_connection(stream, &req, state, req_guard);
+                return;
+            }
             let is_head = req.method == "HEAD";
             let resp = dispatch(&req, state);
             let _ = write_response(&mut stream, &resp, is_head);
@@ -220,6 +237,277 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         Ok(None) => {}
         Err(resp) => {
             let _ = write_response(&mut stream, &resp, false);
+        }
+    }
+    drop(req_guard);
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FileSig {
+    size: u64,
+    mtime_nanos: u128,
+}
+
+impl FileSig {
+    fn from_path(path: Option<&Path>) -> Self {
+        let Some(p) = path else {
+            return Self::default();
+        };
+        let Ok(meta) = fs::metadata(p) else {
+            return Self::default();
+        };
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Self {
+            size: meta.len(),
+            mtime_nanos,
+        }
+    }
+
+    fn mtime_ms(self) -> u64 {
+        (self.mtime_nanos / 1_000_000).min(u64::MAX as u128) as u64
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SseFingerprint {
+    data_version: i64,
+    records: i64,
+    max_updated_at: i64,
+    stats_activity: i64,
+    links: i64,
+    intelligence: FileSig,
+    hook_sessions: FileSig,
+    aliases: FileSig,
+}
+
+impl SseFingerprint {
+    fn key_string(&self) -> String {
+        format!(
+            "dv{}:r{}:u{}:s{}:l{}:i{}_{}:h{}_{}:a{}_{}",
+            self.data_version,
+            self.records,
+            self.max_updated_at,
+            self.stats_activity,
+            self.links,
+            self.intelligence.size,
+            self.intelligence.mtime_nanos,
+            self.hook_sessions.size,
+            self.hook_sessions.mtime_nanos,
+            self.aliases.size,
+            self.aliases.mtime_nanos,
+        )
+    }
+
+    fn to_event_json(&self) -> Value {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        json!({
+            "fingerprint": self.key_string(),
+            "data_version": self.data_version,
+            "records": self.records,
+            "links": self.links,
+            "intelligence": {
+                "size": self.intelligence.size,
+                "mtime_ms": self.intelligence.mtime_ms(),
+            },
+            "hook_sessions": {
+                "size": self.hook_sessions.size,
+                "mtime_ms": self.hook_sessions.mtime_ms(),
+            },
+            "ts_ms": ts_ms,
+        })
+    }
+}
+
+fn open_sse_ro_conn(db: &Path) -> Option<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db, flags).ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(1000));
+    Some(conn)
+}
+
+fn collect_sse_fingerprint(db: &Path, conn_slot: &mut Option<Connection>) -> SseFingerprint {
+    if conn_slot.is_none() {
+        *conn_slot = open_sse_ro_conn(db);
+    }
+
+    let mut data_version = 0i64;
+    let mut records = 0i64;
+    let mut max_updated_at = 0i64;
+    let mut stats_activity = 0i64;
+    let mut links = 0i64;
+
+    let query_ok = if let Some(conn) = conn_slot.as_ref() {
+        let dv = conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+        let rec = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM records",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        );
+        let st = conn.query_row(
+            "SELECT COUNT(*) + COALESCE(SUM(use_count + confirm_count + contradict_count + CASE WHEN status = 'superseded' THEN 1 ELSE 0 END), 0) FROM record_stats",
+            [],
+            |r| r.get::<_, i64>(0),
+        );
+        let lnk = conn.query_row("SELECT COUNT(*) FROM memory_links", [], |r| {
+            r.get::<_, i64>(0)
+        });
+        match (dv, rec, st, lnk) {
+            (Ok(dv), Ok((rc, mu)), Ok(sa), Ok(lc)) => {
+                data_version = dv;
+                records = rc;
+                max_updated_at = mu;
+                stats_activity = sa;
+                links = lc;
+                true
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+
+    if !query_ok {
+        *conn_slot = None;
+    }
+
+    let intel_path = crate::intelligence::sidecar_path(db, "intelligence.json");
+    let hooks_path = crate::intelligence::sidecar_path(db, "hook-sessions.json");
+    let aliases_path = crate::intelligence::sidecar_path(db, "aliases.json");
+
+    SseFingerprint {
+        data_version,
+        records,
+        max_updated_at,
+        stats_activity,
+        links,
+        intelligence: FileSig::from_path(intel_path.as_deref()),
+        hook_sessions: FileSig::from_path(hooks_path.as_deref()),
+        aliases: FileSig::from_path(aliases_path.as_deref()),
+    }
+}
+
+fn write_sse_event(stream: &mut TcpStream, event_name: &str, payload: &Value) -> std::io::Result<()> {
+    let data = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
+    let frame = format!("event: {event_name}\ndata: {data}\n\n");
+    stream.write_all(frame.as_bytes())?;
+    stream.flush()
+}
+
+fn handle_sse_connection(
+    mut stream: TcpStream,
+    req: &HttpRequest,
+    state: &ServerState,
+    req_guard: ActiveConnGuard,
+) {
+    if let Err(resp) = verify_host_allowlist(req, state) {
+        let _ = write_response(&mut stream, &resp, req.method == "HEAD");
+        return;
+    }
+    if req.method == "HEAD" {
+        let head_headers = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream; charset=utf-8\r\n",
+            "Cache-Control: no-cache\r\n",
+            "X-Accel-Buffering: no\r\n",
+            "Connection: close\r\n",
+            "X-Content-Type-Options: nosniff\r\n",
+            "X-Frame-Options: DENY\r\n",
+            "Referrer-Policy: no-referrer\r\n",
+            "\r\n",
+        );
+        let _ = stream.write_all(head_headers.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+    if req.method != "GET" {
+        let _ = write_response(
+            &mut stream,
+            &HttpResponse::error(405, format!("method {} not allowed", req.method)),
+            false,
+        );
+        return;
+    }
+
+    let prev_sse = state.active_sse.fetch_add(1, Ordering::AcqRel);
+    if prev_sse >= MAX_SSE_CONNS {
+        state.active_sse.fetch_sub(1, Ordering::AcqRel);
+        let _ = write_response(
+            &mut stream,
+            &HttpResponse::error(503, "too many live event streams; retry shortly"),
+            false,
+        );
+        return;
+    }
+    let _sse_guard = ActiveConnGuard(Arc::clone(&state.active_sse));
+    // Release the regular connection slot immediately so SSE streams never starve regular API traffic.
+    drop(req_guard);
+
+    let _ = stream.set_write_timeout(Some(SSE_WRITE_TIMEOUT));
+
+    let sse_headers = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream; charset=utf-8\r\n",
+        "Cache-Control: no-cache\r\n",
+        "X-Accel-Buffering: no\r\n",
+        "Connection: close\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "X-Frame-Options: DENY\r\n",
+        "Referrer-Policy: no-referrer\r\n",
+        "\r\n",
+    );
+    if stream.write_all(sse_headers.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    let mut ro_conn = open_sse_ro_conn(&state.db);
+    let mut last_fp = collect_sse_fingerprint(&state.db, &mut ro_conn);
+    if write_sse_event(&mut stream, "snapshot", &last_fp.to_event_json()).is_err() {
+        return;
+    }
+
+    let once = matches!(
+        req.query.get("once").map(String::as_str),
+        Some("1" | "true" | "yes")
+    );
+    if once {
+        return;
+    }
+
+    let mut last_ping = Instant::now();
+    loop {
+        let mut waited = Duration::ZERO;
+        while waited < SSE_POLL_INTERVAL {
+            if state.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let step = (SSE_POLL_INTERVAL - waited).min(SSE_POLL_SLICE);
+            thread::sleep(step);
+            waited += step;
+        }
+        if state.stop.load(Ordering::Acquire) {
+            return;
+        }
+
+        let next_fp = collect_sse_fingerprint(&state.db, &mut ro_conn);
+        if next_fp != last_fp {
+            last_fp = next_fp;
+            if write_sse_event(&mut stream, "update", &last_fp.to_event_json()).is_err() {
+                return;
+            }
+            last_ping = Instant::now();
+        } else if last_ping.elapsed() >= SSE_KEEPALIVE_INTERVAL {
+            if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                return;
+            }
+            last_ping = Instant::now();
         }
     }
 }
@@ -862,7 +1150,9 @@ fn handle_graph(req: &HttpRequest, db: &Path) -> HttpResponse {
     let source = non_empty(&req.query, "source");
     let project = non_empty(&req.query, "project");
     handle_store_read(db, |store| {
-        store.knowledge_graph(source.as_deref(), project.as_deref(), limit)
+        let mut graph = store.knowledge_graph(source.as_deref(), project.as_deref(), limit)?;
+        layout::attach_graph_coordinates(&mut graph);
+        Ok(graph)
     })
 }
 

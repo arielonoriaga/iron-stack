@@ -195,6 +195,24 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
 }
 .mode-dot { width: 7px; height: 7px; border-radius: 50%; }
 .topbar-right { display: flex; align-items: center; gap: 7px; }
+.live-badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 28px; padding: 0 9px; border-radius: 999px;
+  background: var(--deep); border: 1px solid var(--border);
+  font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+  color: var(--text-muted); user-select: none;
+  transition: border-color 180ms var(--ease), color 180ms var(--ease), background 180ms var(--ease);
+}
+.live-badge.connected { border-color: var(--ok-border); color: var(--ok); }
+.live-badge.reconnecting { border-color: var(--warn-border); color: var(--warn); }
+.live-badge.pulse { background: var(--ok-soft); }
+.live-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--text-muted);
+  transition: background 180ms var(--ease), box-shadow 180ms var(--ease);
+}
+.live-badge.connected .live-dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.live-badge.reconnecting .live-dot { background: var(--warn); }
 
 .pulse-strip {
   background: var(--deep);
@@ -506,6 +524,10 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
   </nav>
 
   <div class="topbar-right">
+    <span class="live-badge" id="liveBadge" title="Live memory stream status" aria-live="polite">
+      <span class="live-dot" id="liveDot"></span>
+      <span id="liveLabel">Connecting</span>
+    </span>
     <button class="btn btn-sm btn-accent" id="btnNewMemory">+ Remember</button>
     <button class="btn btn-sm btn-ghost" id="btnTheme" title="Toggle light / dark theme">☀</button>
     <button class="btn btn-sm btn-ghost" id="btnHelp" title="Keyboard shortcuts">?</button>
@@ -1036,20 +1058,20 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
     if (brainAnim) { cancelAnimationFrame(brainAnim); brainAnim = null; }
   }
 
-  async function loadBrainGraph() {
+  async function loadBrainGraph(silent = false) {
     const seq = ++state.brain.seq;
     const params = new URLSearchParams();
     params.set('source', state.brain.source);
     params.set('limit', String(state.brain.limit));
-    $('#brainCountBadge').textContent = 'Loading constellation…';
+    if (!silent) $('#brainCountBadge').textContent = 'Loading constellation…';
     try {
       const data = await apiGet(`/api/graph?${params.toString()}`);
       if (seq !== state.brain.seq) return;
       state.brain.data = data;
       $('#brainCountBadge').textContent = `${fmtNum(data.nodes.length)} of ${fmtNum(data.total_matching)} nodes · ${fmtNum(data.edges.length)} links`;
-      if (state.view === 'brain') initBrainCanvas();
+      if (state.view === 'brain') initBrainCanvas(silent);
     } catch (err) {
-      toast(err.message, 'err');
+      if (!silent) toast(err.message, 'err');
     }
   }
 
@@ -1071,7 +1093,7 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
     return n.canonical_root || n.project;
   }
 
-  function initBrainCanvas() {
+  function initBrainCanvas(preserveView = false) {
     stopBrainLoop();
     const wrap = $('#brainStage');
     const canvas = $('#brainCanvas');
@@ -1098,10 +1120,15 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
     const nodes = data.nodes.map((n) => {
       const rawZ = nodeZone(n);
       const zone = sortedZones.length > 14 && !topZones.has(rawZ) ? 'Other Zones' : rawZ;
+      const sx = (typeof n.x === 'number' && Number.isFinite(n.x)) ? n.x : null;
+      const sy = (typeof n.y === 'number' && Number.isFinite(n.y)) ? n.y : null;
       return {
         ...n,
         zone,
         r: 6.5 + Math.min(14, Math.sqrt(Math.max(0, n.degree || 0)) * 3.1),
+        serverX: sx,
+        serverY: sy,
+        userDragged: false,
         x: 0, y: 0, vx: 0, vy: 0,
       };
     });
@@ -1133,15 +1160,48 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
       }
     });
 
-    const prevPos = new Map((brainState?.nodes || []).map((n) => [n.id, { x: n.x, y: n.y }]));
-    nodes.forEach((n, idx) => {
-      const zc = zoneCenters.get(n.zone);
-      const old = prevPos.get(n.id);
-      const a = (idx * 2.39996) % (Math.PI * 2);
-      const rad = 16 + ((idx * 17) % 42);
-      n.x = old ? old.x : zc.x + Math.cos(a) * rad;
-      n.y = old ? old.y : zc.y + Math.sin(a) * rad;
-    });
+    const hasServerLayout = nodes.length > 0 && nodes.every((n) => n.serverX !== null && n.serverY !== null);
+    const prevPos = new Map((brainState?.nodes || []).map((n) => [n.id, { x: n.x, y: n.y, userDragged: Boolean(n.userDragged) }]));
+
+    if (hasServerLayout) {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const n of nodes) {
+        if (n.serverX < minX) minX = n.serverX;
+        if (n.serverX > maxX) maxX = n.serverX;
+        if (n.serverY < minY) minY = n.serverY;
+        if (n.serverY > maxY) maxY = n.serverY;
+      }
+      const midX = (minX + maxX) / 2;
+      const midY = (minY + maxY) / 2;
+      const spanX = Math.max(1, maxX - minX);
+      const spanY = Math.max(1, maxY - minY);
+      const padX = Math.max(64, W * 0.12);
+      const padY = Math.max(64, H * 0.14);
+      const availW = Math.max(120, W - padX * 2);
+      const availH = Math.max(120, H - padY * 2);
+      const scale = nodes.length <= 1 ? 1.0 : Math.min(1.6, availW / spanX, availH / spanY);
+
+      nodes.forEach((n) => {
+        const old = preserveView ? prevPos.get(n.id) : null;
+        if (old && old.userDragged) {
+          n.x = old.x;
+          n.y = old.y;
+          n.userDragged = true;
+        } else {
+          n.x = W / 2 + (n.serverX - midX) * scale;
+          n.y = H / 2 + (n.serverY - midY) * scale;
+        }
+      });
+    } else {
+      nodes.forEach((n, idx) => {
+        const zc = zoneCenters.get(n.zone);
+        const old = prevPos.get(n.id);
+        const a = (idx * 2.39996) % (Math.PI * 2);
+        const rad = 16 + ((idx * 17) % 42);
+        n.x = old ? old.x : zc.x + Math.cos(a) * rad;
+        n.y = old ? old.y : zc.y + Math.sin(a) * rad;
+      });
+    }
 
     const nodeMap = new Map(nodes.map((n) => [n.id, n]));
     const edges = data.edges.filter((e) => nodeMap.has(e.from) && nodeMap.has(e.to));
@@ -1154,7 +1214,9 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
       stars.push({ x: h1 * W, y: h2 * H, r: 0.6 + h3 * 1.1, phase: h3 * 40, speed: 1.0 + h3 * 2.0 });
     }
 
-    const cam = { x: 0, y: 0, zoom: isMobile() ? 0.66 : 0.94 };
+    const cam = (preserveView && brainState?.cam)
+      ? { x: brainState.cam.x, y: brainState.cam.y, zoom: brainState.cam.zoom }
+      : { x: 0, y: 0, zoom: isMobile() ? 0.66 : 0.94 };
     let hovered = null;
     let dragged = null;
     let panning = false;
@@ -1204,7 +1266,7 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
       const rect = canvas.getBoundingClientRect();
       const sx = ev.clientX - rect.left, sy = ev.clientY - rect.top;
       const w = screenToWorld(sx, sy);
-      if (dragged) { dragged.x = w.x; dragged.y = w.y; dragged.vx = 0; dragged.vy = 0; return; }
+      if (dragged) { dragged.x = w.x; dragged.y = w.y; dragged.vx = 0; dragged.vy = 0; dragged.userDragged = true; return; }
       if (panning) { cam.x = panStart.cx + (sx - panStart.x) / cam.zoom; cam.y = panStart.cy + (sy - panStart.y) / cam.zoom; return; }
       const hit = hitNode(w.x, w.y);
       hovered = hit;
@@ -1312,7 +1374,7 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
       const visEdges = activeEdges();
 
       const cooling = dragged ? 1.0 : Math.max(0.08, 1.0 - frameCount / 220);
-      if (cooling > 0.085 || dragged) {
+      if (!hasServerLayout && (cooling > 0.085 || dragged)) {
         for (const n of nodes) {
           if (n === dragged) continue;
           const zc = zoneCenters.get(n.zone);
@@ -2818,8 +2880,196 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
   });
 
   window.addEventListener('resize', () => {
-    if (state.view === 'brain' && state.brain.data) initBrainCanvas();
+    if (state.view === 'brain' && state.brain.data) initBrainCanvas(true);
   });
+
+  function initLiveEvents() {
+    const LOCK_NAME = 'iron-ui-sse-leader';
+    const CHANNEL_NAME = 'iron-ui-events';
+    const badge = $('#liveBadge');
+    const label = $('#liveLabel');
+    if (!badge || !label) return;
+
+    let isLeader = false;
+    let leaderStatus = 'reconnecting';
+    let lastAppliedFingerprint = '';
+    let lastSeenFingerprint = '';
+    let pendingFingerprint = '';
+    let liveRefreshTimer = null;
+    let liveRefreshInFlight = false;
+    let liveRefreshPending = false;
+    let pulseTimer = null;
+    let closeEs = null;
+    let releaseLock = null;
+
+    const channel = (typeof BroadcastChannel === 'function')
+      ? new BroadcastChannel(CHANNEL_NAME)
+      : null;
+
+    function postChannel(msg) {
+      if (!channel) return;
+      try { channel.postMessage(msg); } catch (_) {}
+    }
+
+    function setLiveStatus(status, role) {
+      badge.classList.remove('connected', 'reconnecting', 'offline');
+      badge.classList.add(status);
+      if (status === 'connected') {
+        label.textContent = 'Live';
+        badge.title = role === 'follower'
+          ? 'Live updates active (synced via leader tab)'
+          : role === 'leader'
+            ? 'Live updates active (SSE leader tab)'
+            : 'Live updates active (direct SSE)';
+      } else if (status === 'reconnecting') {
+        label.textContent = 'Reconnecting';
+        badge.title = 'Reconnecting to live memory stream…';
+      } else {
+        label.textContent = 'Offline';
+        badge.title = 'Live memory stream unavailable';
+      }
+    }
+
+    function pulseLiveBadge() {
+      badge.classList.add('pulse');
+      clearTimeout(pulseTimer);
+      pulseTimer = setTimeout(() => badge.classList.remove('pulse'), 650);
+    }
+
+    async function runLiveRefresh() {
+      if (liveRefreshInFlight) {
+        liveRefreshPending = true;
+        return;
+      }
+      liveRefreshInFlight = true;
+      liveRefreshPending = false;
+      const targetFp = pendingFingerprint;
+      try {
+        await loadCoreData();
+        if (state.view === 'brain') {
+          await loadBrainGraph(true);
+        } else if (state.view === 'desk') {
+          await loadQueue(false);
+        }
+        if (targetFp) lastAppliedFingerprint = targetFp;
+        pulseLiveBadge();
+      } catch (_) {
+        // Transient refresh errors should not interrupt the user; next update retries cleanly.
+      } finally {
+        liveRefreshInFlight = false;
+        if (liveRefreshPending) {
+          liveRefreshPending = false;
+          scheduleLiveRefresh({ fingerprint: pendingFingerprint });
+        }
+      }
+    }
+
+    function scheduleLiveRefresh(payload) {
+      const fp = payload?.fingerprint || '';
+      if (fp && fp === lastAppliedFingerprint) return;
+      if (fp) pendingFingerprint = fp;
+      clearTimeout(liveRefreshTimer);
+      liveRefreshTimer = setTimeout(runLiveRefresh, 350);
+    }
+
+    function connectEventSource(role) {
+      if (typeof EventSource !== 'function') {
+        setLiveStatus('offline', role);
+        return () => {};
+      }
+      const es = new EventSource('/api/events');
+
+      es.addEventListener('snapshot', (ev) => {
+        let payload = null;
+        try { payload = JSON.parse(ev.data); } catch (_) {}
+        const fp = payload?.fingerprint || '';
+        leaderStatus = 'connected';
+        if (fp) {
+          lastSeenFingerprint = fp;
+          if (!lastAppliedFingerprint) lastAppliedFingerprint = fp;
+        }
+        setLiveStatus('connected', role);
+        postChannel({ type: 'snapshot', payload, ts: Date.now() });
+        postChannel({ type: 'status', status: 'connected', ts: Date.now() });
+      });
+
+      es.addEventListener('update', (ev) => {
+        let payload = null;
+        try { payload = JSON.parse(ev.data); } catch (_) {}
+        const fp = payload?.fingerprint || '';
+        leaderStatus = 'connected';
+        if (fp) lastSeenFingerprint = fp;
+        setLiveStatus('connected', role);
+        postChannel({ type: 'update', payload, ts: Date.now() });
+        scheduleLiveRefresh(payload);
+      });
+
+      es.onerror = () => {
+        leaderStatus = 'reconnecting';
+        setLiveStatus('reconnecting', role);
+        postChannel({ type: 'status', status: 'reconnecting', ts: Date.now() });
+      };
+
+      return () => {
+        try { es.close(); } catch (_) {}
+      };
+    }
+
+    if (channel) {
+      channel.onmessage = (ev) => {
+        const msg = ev.data;
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'hello' && isLeader) {
+          postChannel({
+            type: 'status',
+            status: leaderStatus,
+            fingerprint: lastSeenFingerprint,
+            ts: Date.now(),
+          });
+          return;
+        }
+        if (isLeader) return;
+        if (msg.type === 'status') {
+          if (msg.fingerprint && !lastAppliedFingerprint) {
+            lastAppliedFingerprint = msg.fingerprint;
+          }
+          setLiveStatus(msg.status === 'connected' ? 'connected' : 'reconnecting', 'follower');
+        } else if (msg.type === 'snapshot') {
+          const fp = msg.payload?.fingerprint || '';
+          if (fp && !lastAppliedFingerprint) lastAppliedFingerprint = fp;
+          setLiveStatus('connected', 'follower');
+        } else if (msg.type === 'update') {
+          setLiveStatus('connected', 'follower');
+          scheduleLiveRefresh(msg.payload);
+        }
+      };
+    }
+
+    const teardown = () => {
+      clearTimeout(liveRefreshTimer);
+      clearTimeout(pulseTimer);
+      if (closeEs) { closeEs(); closeEs = null; }
+      if (releaseLock) { releaseLock(); releaseLock = null; }
+      if (channel) { try { channel.close(); } catch (_) {} }
+    };
+    window.addEventListener('pagehide', teardown);
+    window.addEventListener('beforeunload', teardown);
+
+    if (navigator.locks && typeof navigator.locks.request === 'function' && channel) {
+      postChannel({ type: 'hello', ts: Date.now() });
+      navigator.locks.request(LOCK_NAME, () => new Promise((resolve) => {
+        isLeader = true;
+        releaseLock = resolve;
+        closeEs = connectEventSource('leader');
+      })).catch(() => {
+        isLeader = true;
+        closeEs = connectEventSource('direct');
+      });
+    } else {
+      isLeader = true;
+      closeEs = connectEventSource('direct');
+    }
+  }
 
   (async () => {
     applyTheme();
@@ -2829,6 +3079,7 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
     } catch (err) {
       toast(`Failed to load Iron Memory index: ${err.message}`, 'err');
     }
+    initLiveEvents();
   })();
 })();
 </script>

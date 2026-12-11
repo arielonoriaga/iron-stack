@@ -905,3 +905,188 @@ fn ui_v03_intelligence_sleep_semantic_rrf_graph_drift_sections_and_outcomes() {
     let (s_empty_q, _) = srv.get_json("/api/context?q=");
     assert_eq!(s_empty_q, 400);
 }
+
+#[test]
+fn ui_sse_events_snapshot_headers_host_guard_and_live_update() {
+    let (_tmp, db) = seed_db();
+    let srv = TestServer::start(&db);
+
+    // 1. GET /api/events?once=1 returns 200, SSE headers, and valid JSON snapshot event
+    let resp = srv.request("GET", "/api/events?once=1", &[], None);
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.headers.get("content-type").map(String::as_str),
+        Some("text/event-stream; charset=utf-8")
+    );
+    assert_eq!(
+        resp.headers.get("cache-control").map(String::as_str),
+        Some("no-cache")
+    );
+    assert_eq!(
+        resp.headers.get("x-accel-buffering").map(String::as_str),
+        Some("no")
+    );
+    let body = String::from_utf8(resp.body).expect("UTF-8 SSE payload");
+    assert!(
+        body.contains("event: snapshot\n"),
+        "expected snapshot event header, got: {body}"
+    );
+    let data_line = body
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("expected data: line in SSE snapshot");
+    let snap: Value = serde_json::from_str(data_line).expect("valid JSON in SSE snapshot data");
+    assert!(snap["fingerprint"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(snap["records"], 6);
+    assert_eq!(snap["links"], 1);
+    assert!(snap["data_version"].is_number());
+    assert!(snap["intelligence"]["size"].is_number());
+    assert!(snap["hook_sessions"]["size"].is_number());
+    assert!(snap["ts_ms"].as_u64().is_some_and(|t| t > 0));
+
+    // 2. DNS rebinding guard blocks bad Host header on /api/events with 403
+    let evil_host = format!("evil.attacker:{}", srv.addr.port());
+    let bad_host = srv.request("GET", "/api/events?once=1", &[("Host", &evil_host)], None);
+    assert_eq!(bad_host.status, 403);
+
+    // 3. Method check rejects POST /api/events with 405
+    let bad_method = srv.request(
+        "POST",
+        "/api/events",
+        &[("Content-Type", "application/json")],
+        Some(b"{}"),
+    );
+    assert_eq!(bad_method.status, 405);
+
+    // 4. Open a live SSE stream, trigger a DB write, and assert `event: update` arrives
+    let mut sse_stream = TcpStream::connect_timeout(&srv.addr, Duration::from_secs(5))
+        .expect("connect SSE stream");
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    sse_stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req = format!(
+        "GET /api/events HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
+        srv.addr
+    );
+    sse_stream.write_all(req.as_bytes()).unwrap();
+    sse_stream.flush().unwrap();
+
+    let mut acc = String::new();
+    let mut chunk = [0u8; 2048];
+    let snap_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !acc.contains("\n\n") || !acc.contains("event: snapshot\n") {
+        assert!(
+            std::time::Instant::now() < snap_deadline,
+            "timed out waiting for initial SSE snapshot; got: {acc}"
+        );
+        let n = sse_stream.read(&mut chunk).expect("read initial snapshot");
+        assert!(n > 0, "SSE stream closed prematurely before snapshot");
+        acc.push_str(std::str::from_utf8(&chunk[..n]).unwrap());
+    }
+
+    // Trigger a mutation through regular HTTP API while SSE is open
+    let origin = format!("http://{}", srv.addr);
+    let (s_fb, _) = srv.post_json(
+        "/api/feedback",
+        &json!({"id": "rec_md_1", "outcome": "helpful"}),
+        &[("Origin", origin.as_str())],
+    );
+    assert_eq!(s_fb, 200);
+
+    // Wait for `event: update` with bounded deadline
+    let upd_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !acc.contains("event: update\n") {
+        assert!(
+            std::time::Instant::now() < upd_deadline,
+            "timed out waiting for SSE update event; got: {acc}"
+        );
+        let n = sse_stream.read(&mut chunk).expect("read SSE update");
+        assert!(n > 0, "SSE stream closed prematurely before update");
+        acc.push_str(std::str::from_utf8(&chunk[..n]).unwrap());
+    }
+    let update_section = acc
+        .split("event: update\n")
+        .nth(1)
+        .expect("update section present");
+    let update_data = update_section
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("update data line");
+    let upd_json: Value = serde_json::from_str(update_data).expect("valid update JSON");
+    assert_ne!(upd_json["fingerprint"], snap["fingerprint"]);
+    drop(sse_stream);
+}
+
+#[test]
+fn ui_sse_connection_cap_returns_503_without_starving_regular_api() {
+    let (_tmp, db) = seed_db();
+    let srv = TestServer::start(&db);
+
+    // Hold 8 concurrent live SSE connections (the MAX_SSE_CONNS cap)
+    let mut holders = Vec::new();
+    for _ in 0..8 {
+        let mut s = TcpStream::connect_timeout(&srv.addr, Duration::from_secs(5))
+            .expect("connect SSE holder");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!("GET /api/events HTTP/1.1\r\nHost: {}\r\n\r\n", srv.addr);
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        // Wait until snapshot arrives so the SSE slot is definitely acquired
+        let mut buf = [0u8; 2048];
+        let mut received = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !received.contains("event: snapshot\n") {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for holder snapshot");
+            let n = s.read(&mut buf).expect("read holder snapshot");
+            assert!(n > 0, "holder closed prematurely");
+            received.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+        }
+        holders.push(s);
+    }
+
+    // 9th SSE connection must be rejected with 503
+    let overflow = srv.request("GET", "/api/events?once=1", &[], None);
+    assert_eq!(overflow.status, 503);
+
+    // Regular API routes remain completely unstarved and succeed with 200
+    let (health_status, health) = srv.get_json("/api/health");
+    assert_eq!(health_status, 200);
+    assert_eq!(health["ok"], true);
+
+    drop(holders);
+}
+
+#[test]
+fn ui_graph_returns_deterministic_finite_xy_coordinates_on_every_node() {
+    let (_tmp, db) = seed_db();
+    let srv = TestServer::start(&db);
+
+    let (s1, g1) = srv.get_json("/api/graph?source=curated&limit=50");
+    let (s2, g2) = srv.get_json("/api/graph?source=curated&limit=50");
+    assert_eq!(s1, 200);
+    assert_eq!(s2, 200);
+
+    let nodes1 = g1["nodes"].as_array().expect("nodes array");
+    let nodes2 = g2["nodes"].as_array().expect("nodes array");
+    assert_eq!(nodes1.len(), 3);
+    assert_eq!(nodes1.len(), nodes2.len());
+
+    for (n1, n2) in nodes1.iter().zip(nodes2.iter()) {
+        assert_eq!(n1["id"], n2["id"]);
+        let x1 = n1["x"].as_f64().expect("numeric x coordinate");
+        let y1 = n1["y"].as_f64().expect("numeric y coordinate");
+        let x2 = n2["x"].as_f64().expect("numeric x coordinate");
+        let y2 = n2["y"].as_f64().expect("numeric y coordinate");
+        assert!(x1.is_finite() && y1.is_finite());
+        assert_eq!(x1, x2, "x coordinate must be deterministic across runs");
+        assert_eq!(y1, y2, "y coordinate must be deterministic across runs");
+        // Existing fields preserved
+        assert!(n1["title"].is_string());
+        assert!(n1["canonical_root"].is_string());
+        assert!(n1["cluster"].is_string());
+    }
+}
