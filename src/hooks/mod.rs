@@ -234,18 +234,27 @@ fn resolve_path_with_cwd(raw: &str, cwd: Option<&Path>) -> PathBuf {
 }
 
 fn rel_path_within_root(repo_root: &Path, target: &Path) -> Option<String> {
-    if let Ok(rel) = target.strip_prefix(repo_root) {
+    let has_parent_dir = target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if !has_parent_dir
+        && let Ok(rel) = target.strip_prefix(repo_root)
+    {
         let s = rel.to_string_lossy().replace('\\', "/");
         if !s.is_empty() {
             return Some(s);
         }
     }
     let canon_root = std::fs::canonicalize(repo_root).ok()?;
-    let canon_target = std::fs::canonicalize(target).ok().or_else(|| {
-        let parent = target.parent()?;
-        let name = target.file_name()?;
-        Some(std::fs::canonicalize(parent).ok()?.join(name))
-    })?;
+    if let Some(raw) = target.to_str()
+        && let Some(norm) = graph::architecture::normalize_within_repo(&canon_root, raw)
+    {
+        return Some(norm);
+    }
+    let parent = target.parent()?;
+    let name = target.file_name()?;
+    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    let canon_target = canon_parent.join(name);
     let rel = canon_target.strip_prefix(&canon_root).ok()?;
     let s = rel.to_string_lossy().replace('\\', "/");
     if s.is_empty() { None } else { Some(s) }
@@ -1347,6 +1356,17 @@ mod tests {
             handle_hook_payload(&db, AgentDialect::Claude, HookEvent::PostToolUse, &bare_edit)
                 .unwrap()
                 .is_none()
+        );
+
+        // 7. `rel_path_within_root` rejects `..` escapes and normalizes intra-repo `..`.
+        assert!(
+            rel_path_within_root(&repo, &repo.join("src/domain/../../../outside.rs")).is_none(),
+            "parent traversal outside repo must be rejected"
+        );
+        assert_eq!(
+            rel_path_within_root(&repo, &repo.join("src/domain/../../outside.rs")).as_deref(),
+            Some("outside.rs"),
+            "intra-repo `..` must normalize out of src/domain"
         );
     }
 }
