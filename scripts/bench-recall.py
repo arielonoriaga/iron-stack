@@ -657,7 +657,7 @@ def copy_source_db(src_db: Path, tmp_dir: Path) -> Path:
         "archive.db",
         "archive.db-wal",
         "archive.db-shm",
-        "project-aliases.json",
+        "aliases.json",
     ):
         sib = src_dir / sidecar
         if sib.is_file():
@@ -691,14 +691,31 @@ def derive_db_probe_cases(db_path: Path, limit: int = 10) -> tuple[list[dict[str
         cur = conn.cursor()
         rows = cur.execute(
             """
-            SELECT id, kind, project, title
-            FROM records
-            WHERE source_type != 'claude_history'
-              AND length(trim(title)) >= 12
-            ORDER BY updated_at DESC
+            SELECT r.id, r.kind, r.project, r.title
+            FROM records r
+            LEFT JOIN record_stats s ON s.record_id = r.id
+            WHERE r.source_type IN ('markdown', 'iron')
+              AND COALESCE(s.status, 'active') != 'superseded'
+              AND length(trim(r.title)) >= 12
+            ORDER BY r.updated_at DESC
             LIMIT 80
             """
         ).fetchall()
+        rule_row = next((r for r in rows if r[1] in RULES_KINDS), None)
+        if rule_row is None:
+            rule_row = cur.execute(
+                """
+                SELECT r.id, r.kind, r.project, r.title
+                FROM records r
+                LEFT JOIN record_stats s ON s.record_id = r.id
+                WHERE r.source_type IN ('markdown', 'iron')
+                  AND COALESCE(s.status, 'active') != 'superseded'
+                  AND r.kind IN ('correction', 'gotcha', 'decision')
+                  AND length(trim(r.title)) >= 12
+                ORDER BY r.updated_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
     finally:
         conn.close()
 
@@ -724,7 +741,6 @@ def derive_db_probe_cases(db_path: Path, limit: int = 10) -> tuple[list[dict[str
             break
 
     # Pick a rule record for RulesOnly probing if one exists in the DB.
-    rule_row = next((r for r in rows if r[1] in RULES_KINDS), None)
     rules_probe: dict[str, Any] | None = None
     if rule_row is not None:
         r_id, _, r_proj, r_title = rule_row
