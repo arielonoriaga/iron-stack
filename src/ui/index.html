@@ -2964,9 +2964,9 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
       }
     }
 
-    function scheduleLiveRefresh(payload) {
+    function scheduleLiveRefresh(payload, force = false) {
       const fp = payload?.fingerprint || '';
-      if (fp && fp === lastAppliedFingerprint) return;
+      if (!force && fp && fp === lastAppliedFingerprint) return;
       if (fp) pendingFingerprint = fp;
       clearTimeout(liveRefreshTimer);
       liveRefreshTimer = setTimeout(runLiveRefresh, 350);
@@ -2984,13 +2984,17 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
         try { payload = JSON.parse(ev.data); } catch (_) {}
         const fp = payload?.fingerprint || '';
         leaderStatus = 'connected';
-        if (fp) {
-          lastSeenFingerprint = fp;
-          if (!lastAppliedFingerprint) lastAppliedFingerprint = fp;
-        }
+        if (fp) lastSeenFingerprint = fp;
         setLiveStatus('connected', role);
         postChannel({ type: 'snapshot', payload, ts: Date.now() });
-        postChannel({ type: 'status', status: 'connected', ts: Date.now() });
+        postChannel({ type: 'status', status: 'connected', fingerprint: lastSeenFingerprint, ts: Date.now() });
+        if (fp) {
+          if (!lastAppliedFingerprint) {
+            lastAppliedFingerprint = fp;
+          } else if (fp !== lastAppliedFingerprint) {
+            scheduleLiveRefresh(payload);
+          }
+        }
       });
 
       es.addEventListener('update', (ev) => {
@@ -3001,7 +3005,7 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
         if (fp) lastSeenFingerprint = fp;
         setLiveStatus('connected', role);
         postChannel({ type: 'update', payload, ts: Date.now() });
-        scheduleLiveRefresh(payload);
+        scheduleLiveRefresh(payload, true);
       });
 
       es.onerror = () => {
@@ -3030,17 +3034,28 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
         }
         if (isLeader) return;
         if (msg.type === 'status') {
-          if (msg.fingerprint && !lastAppliedFingerprint) {
-            lastAppliedFingerprint = msg.fingerprint;
-          }
+          const fp = msg.fingerprint || '';
           setLiveStatus(msg.status === 'connected' ? 'connected' : 'reconnecting', 'follower');
+          if (fp) {
+            if (!lastAppliedFingerprint) {
+              lastAppliedFingerprint = fp;
+            } else if (fp !== lastAppliedFingerprint) {
+              scheduleLiveRefresh({ fingerprint: fp });
+            }
+          }
         } else if (msg.type === 'snapshot') {
           const fp = msg.payload?.fingerprint || '';
-          if (fp && !lastAppliedFingerprint) lastAppliedFingerprint = fp;
           setLiveStatus('connected', 'follower');
+          if (fp) {
+            if (!lastAppliedFingerprint) {
+              lastAppliedFingerprint = fp;
+            } else if (fp !== lastAppliedFingerprint) {
+              scheduleLiveRefresh(msg.payload);
+            }
+          }
         } else if (msg.type === 'update') {
           setLiveStatus('connected', 'follower');
-          scheduleLiveRefresh(msg.payload);
+          scheduleLiveRefresh(msg.payload, true);
         }
       };
     }
