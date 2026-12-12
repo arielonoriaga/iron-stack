@@ -944,6 +944,20 @@ fn ui_sse_events_snapshot_headers_host_guard_and_live_update() {
     assert!(snap["hook_sessions"]["size"].is_number());
     assert!(snap["ts_ms"].as_u64().is_some_and(|t| t > 0));
 
+    // Clean reconnect on unchanged DB must return the exact same client-facing fingerprint
+    let resp2 = srv.request("GET", "/api/events?once=1", &[], None);
+    assert_eq!(resp2.status, 200);
+    let body2 = String::from_utf8(resp2.body).expect("UTF-8 SSE payload 2");
+    let data_line2 = body2
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("expected data: line in second SSE snapshot");
+    let snap2: Value = serde_json::from_str(data_line2).expect("valid JSON in second snapshot");
+    assert_eq!(
+        snap2["fingerprint"], snap["fingerprint"],
+        "clean reconnect without DB changes must preserve client-facing fingerprint"
+    );
+
     // 2. DNS rebinding guard blocks bad Host header on /api/events with 403
     let evil_host = format!("evil.attacker:{}", srv.addr.port());
     let bad_host = srv.request("GET", "/api/events?once=1", &[("Host", &evil_host)], None);

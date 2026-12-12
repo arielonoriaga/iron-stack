@@ -7,6 +7,7 @@ const ITERATIONS: usize = 60;
 const CELL_SIZE: f64 = 96.0;
 const REPULSION_RADIUS: f64 = 96.0;
 const MAX_CELL_NEIGHBORS: usize = 24;
+const MAX_BUCKET_SCAN: usize = MAX_CELL_NEIGHBORS * 4;
 const IDEAL_EDGE_LEN: f64 = 48.0;
 const SPRING_STIFFNESS: f64 = 0.08;
 const REPULSION_STRENGTH: f64 = 24.0;
@@ -93,9 +94,14 @@ pub fn compute_layout(node_ids: &[&str], edges: &[LayoutEdge]) -> Vec<Point2D> {
                     let nx = cx.saturating_add(dcx);
                     let mut cur = head[cell_hash(nx, ny) & mask];
                     let mut checked = 0usize;
-                    while cur != usize::MAX && checked < MAX_CELL_NEIGHBORS {
+                    let mut scanned = 0usize;
+                    while cur != usize::MAX
+                        && checked < MAX_CELL_NEIGHBORS
+                        && scanned < MAX_BUCKET_SCAN
+                    {
                         let j = cur;
                         cur = next[cur];
+                        scanned += 1;
                         if j == i || cell_x[j] != nx || cell_y[j] != ny {
                             continue;
                         }
@@ -403,6 +409,24 @@ mod tests {
         assert!(
             elapsed.as_millis() < 1000,
             "expected 500-node O(N) spatial-hash layout under 1s, took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn layout_stays_fast_and_finite_under_degenerate_single_cell_collapse() {
+        // All 500 nodes share the exact same ID so they initialize to the exact same cell/point.
+        // The unconditional MAX_BUCKET_SCAN cap keeps bucket traversal strictly O(N).
+        let ids = vec!["identical_node_id"; 500];
+        let start = Instant::now();
+        let coords = compute_layout(&ids, &[]);
+        let elapsed = start.elapsed();
+
+        assert_eq!(coords.len(), 500);
+        assert!(coords.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+        assert!(
+            elapsed.as_millis() < 1000,
+            "expected 500 collapsed nodes under 1s, took {:?}",
             elapsed
         );
     }

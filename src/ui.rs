@@ -286,10 +286,12 @@ struct SseFingerprint {
 }
 
 impl SseFingerprint {
+    /// Client-facing state fingerprint across connections. Intentionally excludes per-connection
+    /// SQLite `PRAGMA data_version` (which stays in `SseFingerprint`'s `PartialEq` for server-side
+    /// change detection) so clean reconnects without DB changes never trigger spurious UI refreshes.
     fn key_string(&self) -> String {
         format!(
-            "dv{}:r{}:u{}:s{}:l{}:i{}_{}:h{}_{}:a{}_{}",
-            self.data_version,
+            "r{}:u{}:s{}:l{}:i{}_{}:h{}_{}:a{}_{}",
             self.records,
             self.max_updated_at,
             self.stats_activity,
@@ -333,56 +335,43 @@ fn open_sse_ro_conn(db: &Path) -> Option<Connection> {
     Some(conn)
 }
 
-fn collect_sse_fingerprint(db: &Path, conn_slot: &mut Option<Connection>) -> SseFingerprint {
+fn collect_sse_fingerprint(db: &Path, conn_slot: &mut Option<Connection>) -> Option<SseFingerprint> {
     if conn_slot.is_none() {
         *conn_slot = open_sse_ro_conn(db);
     }
+    let conn = conn_slot.as_ref()?;
 
-    let mut data_version = 0i64;
-    let mut records = 0i64;
-    let mut max_updated_at = 0i64;
-    let mut stats_activity = 0i64;
-    let mut links = 0i64;
+    let dv = conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+    let rec = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM records",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    );
+    let st = conn.query_row(
+        "SELECT COUNT(*) + COALESCE(SUM(use_count + confirm_count + contradict_count + CASE WHEN status = 'superseded' THEN 1 ELSE 0 END), 0) FROM record_stats",
+        [],
+        |r| r.get::<_, i64>(0),
+    );
+    let lnk = conn.query_row("SELECT COUNT(*) FROM memory_links", [], |r| {
+        r.get::<_, i64>(0)
+    });
 
-    let query_ok = if let Some(conn) = conn_slot.as_ref() {
-        let dv = conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
-        let rec = conn.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM records",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        );
-        let st = conn.query_row(
-            "SELECT COUNT(*) + COALESCE(SUM(use_count + confirm_count + contradict_count + CASE WHEN status = 'superseded' THEN 1 ELSE 0 END), 0) FROM record_stats",
-            [],
-            |r| r.get::<_, i64>(0),
-        );
-        let lnk = conn.query_row("SELECT COUNT(*) FROM memory_links", [], |r| {
-            r.get::<_, i64>(0)
-        });
+    let (data_version, records, max_updated_at, stats_activity, links) =
         match (dv, rec, st, lnk) {
-            (Ok(dv), Ok((rc, mu)), Ok(sa), Ok(lc)) => {
-                data_version = dv;
-                records = rc;
-                max_updated_at = mu;
-                stats_activity = sa;
-                links = lc;
-                true
+            (Ok(dv), Ok((rc, mu)), Ok(sa), Ok(lc)) => (dv, rc, mu, sa, lc),
+            _ => {
+                // Transient SQLite busy/read failure: drop connection handle so next tick reopens,
+                // and return None so callers never emit a bogus zeroed update event.
+                *conn_slot = None;
+                return None;
             }
-            _ => false,
-        }
-    } else {
-        false
-    };
-
-    if !query_ok {
-        *conn_slot = None;
-    }
+        };
 
     let intel_path = crate::intelligence::sidecar_path(db, "intelligence.json");
     let hooks_path = crate::intelligence::sidecar_path(db, "hook-sessions.json");
     let aliases_path = crate::intelligence::sidecar_path(db, "aliases.json");
 
-    SseFingerprint {
+    Some(SseFingerprint {
         data_version,
         records,
         max_updated_at,
@@ -391,7 +380,7 @@ fn collect_sse_fingerprint(db: &Path, conn_slot: &mut Option<Connection>) -> Sse
         intelligence: FileSig::from_path(intel_path.as_deref()),
         hook_sessions: FileSig::from_path(hooks_path.as_deref()),
         aliases: FileSig::from_path(aliases_path.as_deref()),
-    }
+    })
 }
 
 fn write_sse_event(stream: &mut TcpStream, event_name: &str, payload: &Value) -> std::io::Result<()> {
@@ -452,6 +441,16 @@ fn handle_sse_connection(
 
     let _ = stream.set_write_timeout(Some(SSE_WRITE_TIMEOUT));
 
+    let mut ro_conn = open_sse_ro_conn(&state.db);
+    let Some(mut last_fp) = collect_sse_fingerprint(&state.db, &mut ro_conn) else {
+        let _ = write_response(
+            &mut stream,
+            &HttpResponse::error(503, "memory store temporarily unavailable; retry shortly"),
+            false,
+        );
+        return;
+    };
+
     let sse_headers = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: text/event-stream; charset=utf-8\r\n",
@@ -467,8 +466,6 @@ fn handle_sse_connection(
         return;
     }
 
-    let mut ro_conn = open_sse_ro_conn(&state.db);
-    let mut last_fp = collect_sse_fingerprint(&state.db, &mut ro_conn);
     if write_sse_event(&mut stream, "snapshot", &last_fp.to_event_json()).is_err() {
         return;
     }
@@ -496,8 +493,9 @@ fn handle_sse_connection(
             return;
         }
 
-        let next_fp = collect_sse_fingerprint(&state.db, &mut ro_conn);
-        if next_fp != last_fp {
+        if let Some(next_fp) = collect_sse_fingerprint(&state.db, &mut ro_conn)
+            && next_fp != last_fp
+        {
             last_fp = next_fp;
             if write_sse_event(&mut stream, "update", &last_fp.to_event_json()).is_err() {
                 return;
@@ -1266,5 +1264,44 @@ fn hex_val(b: u8) -> Result<u8> {
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => bail!("invalid hex digit in percent escape"),
+    }
+}
+
+#[cfg(test)]
+mod sse_tests {
+    use super::*;
+
+    #[test]
+    fn collect_sse_fingerprint_returns_none_on_unreadable_db_never_bogus_zeros() {
+        let missing = PathBuf::from("/nonexistent-iron-ui-sse-test-dir/memory.db");
+        let mut conn = None;
+        assert!(collect_sse_fingerprint(&missing, &mut conn).is_none());
+        assert!(conn.is_none());
+    }
+
+    #[test]
+    fn fingerprint_key_excludes_per_connection_data_version_while_partial_eq_keeps_it() {
+        let a = SseFingerprint {
+            data_version: 1,
+            records: 10,
+            max_updated_at: 1_700_000_000,
+            stats_activity: 4,
+            links: 3,
+            intelligence: FileSig {
+                size: 120,
+                mtime_nanos: 999,
+            },
+            hook_sessions: FileSig::default(),
+            aliases: FileSig::default(),
+        };
+        let mut b = a.clone();
+        b.data_version = 7;
+
+        assert_ne!(a, b, "server-side PartialEq must still detect data_version changes");
+        assert_eq!(
+            a.key_string(),
+            b.key_string(),
+            "client-facing fingerprint string must stay stable across clean reconnects"
+        );
     }
 }
