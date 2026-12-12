@@ -694,7 +694,8 @@ fn strip_c_style_comments(src: &str, is_rust: bool, blank_strings: bool) -> Stri
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Strips Python `#` comments outside string literals while preserving `\n` positions.
+/// Strips Python `#` comments and blanks string literal / docstring interiors while
+/// preserving exact 1:1 byte alignment and `\n` positions.
 fn strip_python_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -724,23 +725,29 @@ fn strip_python_comments(src: &str) -> String {
                     continue;
                 }
                 if b == b'\\' && i + 1 < bytes.len() {
-                    out.push(b);
-                    out.push(bytes[i + 1]);
+                    out.push(b' ');
+                    out.push(if bytes[i + 1] == b'\n' { b'\n' } else { b' ' });
                     i += 2;
                     continue;
                 }
-                out.push(b);
+                out.push(if b == b'\n' { b'\n' } else { b' ' });
                 i += 1;
                 continue;
             } else {
-                out.push(b);
                 if b == b'\\' && i + 1 < bytes.len() {
-                    out.push(bytes[i + 1]);
+                    out.push(b' ');
+                    out.push(if bytes[i + 1] == b'\n' { b'\n' } else { b' ' });
                     i += 2;
                     continue;
                 }
-                if b == q || b == b'\n' {
+                if b == q {
                     quote = None;
+                    out.push(b);
+                } else if b == b'\n' {
+                    quote = None;
+                    out.push(b'\n');
+                } else {
+                    out.push(b' ');
                 }
                 i += 1;
                 continue;
@@ -906,16 +913,26 @@ fn extract_rust_imports(src: &str, mapper: &LineMapper) -> Vec<ExtractedImport> 
         });
     }
 
-    for cap in RUST_PATH_ATTR_RE.captures_iter(&cleaned_with_strings) {
+    // Match `#[path = "..."]` against the string-blanked buffer so attributes inside
+    // string or raw-string literals never match, then slice the real path from the
+    // 1:1 byte-aligned `cleaned_with_strings` buffer.
+    for cap in RUST_PATH_ATTR_RE.captures_iter(&cleaned) {
         let m = cap.get(1).unwrap();
         let line = mapper.line_no_at(m.start());
         if line == 0 {
             continue;
         }
+        let Some(raw_target) = cleaned_with_strings.get(m.start()..m.end()) else {
+            continue;
+        };
+        let target = raw_target.trim().to_owned();
+        if target.is_empty() {
+            continue;
+        }
         out.push(ExtractedImport {
             line,
             kind: ImportKind::RustPathAttr,
-            target: m.as_str().to_owned(),
+            target,
             import_text: mapper.raw_line_at(m.start()),
         });
     }
@@ -1034,7 +1051,9 @@ fn join_rust_path(prefix: &str, segment: &str) -> String {
 }
 
 fn extract_js_imports(src: &str, mapper: &LineMapper) -> Vec<ExtractedImport> {
-    let cleaned = strip_c_style_comments(src, false, false);
+    let cleaned_with_strings = strip_c_style_comments(src, false, false);
+    let cleaned_no_strings = strip_c_style_comments(src, false, true);
+    debug_assert_eq!(cleaned_with_strings.len(), cleaned_no_strings.len());
     let mut out = Vec::new();
     let mut seen: HashSet<(usize, String)> = HashSet::new();
 
@@ -1045,13 +1064,19 @@ fn extract_js_imports(src: &str, mapper: &LineMapper) -> Vec<ExtractedImport> {
         &*JS_DYNAMIC_IMPORT_RE,
         &*JS_CONTINUATION_FROM_RE,
     ] {
-        for cap in re.captures_iter(&cleaned) {
+        // Detect import/export/require syntax on the string-blanked buffer so code-like
+        // examples inside quotes or template literals never match, then slice the actual
+        // specifier from the 1:1 byte-aligned `cleaned_with_strings` buffer.
+        for cap in re.captures_iter(&cleaned_no_strings) {
             let m = cap.get(1).unwrap();
             let line = mapper.line_no_at(m.start());
             if line == 0 {
                 continue;
             }
-            let target = m.as_str().trim().to_owned();
+            let Some(raw_target) = cleaned_with_strings.get(m.start()..m.end()) else {
+                continue;
+            };
+            let target = raw_target.trim().to_owned();
             if target.is_empty() || !seen.insert((line, target.clone())) {
                 continue;
             }
@@ -1446,7 +1471,7 @@ fn sort_and_dedup_violations(violations: &mut Vec<ArchViolation>) {
     });
 }
 
-fn normalize_within_repo(canon_root: &Path, raw: &str) -> Option<String> {
+pub(crate) fn normalize_within_repo(canon_root: &Path, raw: &str) -> Option<String> {
     let p = Path::new(raw);
     let candidate = if p.is_absolute() {
         p.to_path_buf()
@@ -1583,7 +1608,7 @@ fn git_has_head(repo_root: &Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn git_untracked_files(repo_root: &Path, prefix: &str) -> BTreeSet<String> {
+fn git_untracked_files(repo_root: &Path) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     let Ok(out) = Command::new("git")
         .arg("-C")
@@ -1591,6 +1616,8 @@ fn git_untracked_files(repo_root: &Path, prefix: &str) -> BTreeSet<String> {
         .args([
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.quotepath=false",
             "ls-files",
             "-z",
             "--others",
@@ -1603,21 +1630,15 @@ fn git_untracked_files(repo_root: &Path, prefix: &str) -> BTreeSet<String> {
     if !out.status.success() {
         return set;
     }
+    // `git -C <repo_root> ls-files` already emits paths relative to `<repo_root>`.
     for raw in out.stdout.split(|&b| b == 0) {
         if raw.is_empty() {
             continue;
         }
-        if let Ok(path) = std::str::from_utf8(raw) {
-            let rel = if prefix.is_empty() {
-                Some(path)
-            } else {
-                path.strip_prefix(prefix)
-            };
-            if let Some(r) = rel
-                && !r.is_empty()
-            {
-                set.insert(r.to_owned());
-            }
+        if let Ok(path) = std::str::from_utf8(raw)
+            && !path.is_empty()
+        {
+            set.insert(path.to_owned());
         }
     }
     set
@@ -1686,6 +1707,10 @@ fn run_git_diff_added(
         "core.fsmonitor=false",
         "-c",
         "core.quotepath=false",
+        "-c",
+        "diff.relative=false",
+        "-c",
+        "diff.noprefix=false",
         "diff",
         "-U0",
         "--no-color",
@@ -1744,7 +1769,7 @@ pub fn check_repo_arch(
 
     if diff_only {
         let prefix = git_show_prefix(&canon_root);
-        let untracked = git_untracked_files(&canon_root, &prefix);
+        let untracked = git_untracked_files(&canon_root);
         let mut added_by_file: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
 
         if git_has_head(&canon_root) {
@@ -2251,5 +2276,118 @@ mod tests {
         ];
         let tv = check_added_lines(tmp.path(), "src/domain/msg.ts", &ts_lines).unwrap();
         assert!(tv.is_empty(), "export const string must not false-positive: {tv:?}");
+    }
+
+    #[test]
+    fn ignores_docstrings_and_string_literals_in_ts_python_and_rust_path_attr() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join("src/domain")).unwrap();
+        write_arch_config(repo, r#"{"preset": "hexagonal"}"#);
+
+        // TS/JS strings and template literals containing import/require/dynamic import
+        fs::write(
+            repo.join("src/domain/docs.ts"),
+            concat!(
+                "export const ex1 = \"import { pool } from '../../infrastructure/db'\";\n",
+                "export const ex2 = 'const r = require(\"../../db/orders\")';\n",
+                "export const ex3 = `\n",
+                "  import { x } from '../../infrastructure/pg';\n",
+                "  export { y } from '../../adapters/http';\n",
+                "  await import('../../infra/client');\n",
+                "`;\n",
+            ),
+        )
+        .unwrap();
+
+        // Python docstrings & quoted strings containing import/from statements
+        fs::write(
+            repo.join("src/domain/docs.py"),
+            concat!(
+                "\"\"\"\n",
+                "Example usage:\n",
+                "from infrastructure.db import Pool\n",
+                "import adapters.http\n",
+                "\"\"\"\n",
+                "NOTE = 'from infrastructure.db import Pool'\n",
+                "MSG = \"import infra.client\"\n",
+            ),
+        )
+        .unwrap();
+
+        // Rust raw string containing #[path = "..."] and mod
+        fs::write(
+            repo.join("src/domain/docs.rs"),
+            "pub const EXAMPLE: &str = r#\"#[path = \"../infrastructure/db.rs\"] mod bad;\"#;\n",
+        )
+        .unwrap();
+
+        let report = check_repo_arch(repo, &[], false).unwrap();
+        assert!(
+            report.violations.is_empty(),
+            "string literals and docstrings must produce 0 false positives, got: {:?}",
+            report.violations
+        );
+
+        // Sanity check: real #[path = "..."] outside strings is STILL caught!
+        let real_attr = check_added_lines(
+            repo,
+            "src/domain/real_attr.rs",
+            &[(1, "#[path = \"../infrastructure/db.rs\"] mod db;".into())],
+        )
+        .unwrap();
+        assert_eq!(real_attr.len(), 1, "real_attr={real_attr:?}");
+        assert_eq!(real_attr[0].target_layer, "infrastructure");
+    }
+
+    #[test]
+    fn monorepo_subdir_catches_untracked_files_and_survives_diff_relative_true() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("mono");
+        let svc = workspace.join("services/orders");
+        fs::create_dir_all(svc.join("src/domain")).unwrap();
+        write_arch_config(&svc, r#"{"preset": "hexagonal"}"#);
+
+        fs::write(svc.join("src/domain/existing.rs"), "pub struct Order;\n").unwrap();
+
+        git(&workspace, &["init", "-q"]);
+        git(&workspace, &["config", "user.email", "test@iron.local"]);
+        git(&workspace, &["config", "user.name", "iron-test"]);
+        git(&workspace, &["add", "."]);
+        git(&workspace, &["commit", "-q", "-m", "init monorepo"]);
+
+        // Enable `diff.relative = true` at the repo level!
+        git(&workspace, &["config", "diff.relative", "true"]);
+
+        // 1. Add brand-new untracked file with domain -> infrastructure leak.
+        fs::write(
+            svc.join("src/domain/new_order.rs"),
+            "use crate::infrastructure::db::Pool;\n",
+        )
+        .unwrap();
+
+        // 2. Edit tracked file with domain -> adapters leak.
+        fs::write(
+            svc.join("src/domain/existing.rs"),
+            "use crate::adapters::http::Router;\npub struct Order;\n",
+        )
+        .unwrap();
+
+        let report = check_repo_arch(&svc, &[], true).unwrap();
+        assert!(report.config_present);
+        assert_eq!(report.checked_files, 2, "report={report:?}");
+        let found: Vec<(&str, &str)> = report
+            .violations
+            .iter()
+            .map(|v| (v.file.as_str(), v.target_layer.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("src/domain/existing.rs", "adapters"),
+                ("src/domain/new_order.rs", "infrastructure"),
+            ],
+            "report={report:?}"
+        );
     }
 }
